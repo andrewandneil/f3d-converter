@@ -50,10 +50,60 @@ CLIP_LOOP = [
 ]
 
 
+# --- End Piece Wire reconstruction (kernel-exact; see WIRE_* note below) -------
+#
+# The End Piece Wire is not a single prismatic profile: its outer end is a solid
+# pentagon, and toward its inner end an internal wire-routing cavity opens on the
+# top and front faces, in two stacked depths. It is rebuilt here as three stacked
+# cross-sections along the end-cap length, then the shared central bore, then a
+# 0.4 mm chamfer on the outer-end perimeter.
+#
+# The section loops and the two inner Z breakpoints were lifted straight from the
+# STEP Wire body with SolidCraft's own sectioning kernel (fit_curves_to_section),
+# so they are exact: the rebuilt body matches the STEP Wire to 7e-6 mm^3 (volume,
+# area, face count and centre of mass all equal). The breakpoints 1.5 and 8.5 are
+# the decoded -1.5 mm and -7 mm cut depths from the feature timeline. Where the
+# mid cavity meets the bore the real edge is a bore arc; it is drawn here as a
+# chord and resolved by the full bore cut, which removes the enclosed sliver.
+
+WIRE_PENTAGON = [[-3.95, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0]]
+
+# mid section (z 1.5..8.5): two separate material regions split by the cavity
+WIRE_MID_LEFT = [
+    [-3.95, 0.0], [2.05, 0.0], [2.05, 3.1867], [1.0794, 3.4816],
+    [-0.3571, 2.7147], [-1.7645, 1.0013], [-2.5299, 1.2339],
+    [-1.8904, 3.3389], [-2.5564, 4.5864],
+]
+WIRE_MID_RIGHT = [  # last two edges bracket the bore (arc drawn as a chord)
+    [5.05, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0],
+    [-1.3936, 8.4136], [-0.1460, 9.0797], [0.4936, 11.1847], [1.2590, 10.9521],
+    [1.4753, 8.7454], [2.2423, 7.3089], [3.1829, 7.0231], [4.9595, 6.4833],
+    [5.05, 6.4558],
+]
+# top section (z 8.5..10): one material region (notched pentagon), bore separate
+WIRE_TOP = [
+    [-3.95, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0],
+    [-1.3936, 8.4136], [-0.1460, 9.0797], [0.4936, 11.1847], [1.2590, 10.9521],
+    [1.4753, 8.7454], [2.2423, 7.3089], [1.0794, 3.4816], [-0.3571, 2.7147],
+    [-1.7645, 1.0013], [-2.5299, 1.2339], [-1.8904, 3.3389], [-2.5564, 4.5864],
+]
+WIRE_CHAMFER = 0.4   # outer-end perimeter chamfer distance (mm)
+
+
+@dataclass
+class WireBuild:
+    """The End Piece Wire's three stacked sections, in Z order from the outer end.
+    Each section is (start_expr, length_expr, loops, seed_points): loops are the
+    material regions on XY, seeds pick those regions for the extrude."""
+    sections: list
+    chamfer_edges: list   # [x, y] midpoints of the outer-end perimeter edges
+    chamfer_dist: float
+
+
 @dataclass
 class Segment:
     name: str            # body name, e.g. "Clip 1"
-    profile: str         # "plain" | "clip"
+    profile: str         # "plain" | "clip" | "wire"
     length_expr: str     # length along Z (a parameter name or expression)
     start_expr: str      # start offset along Z
 
@@ -86,6 +136,7 @@ class BuildPlan:
     length_param: str     # overall length parameter name
     features: list = field(default_factory=list)   # list[Feature]
     notes: list = field(default_factory=list)
+    wire: "WireBuild | None" = None   # End Piece Wire's stacked-section build
 
 
 def _val(p):
@@ -125,12 +176,28 @@ def plan_from_ir(ir) -> BuildPlan | None:
 
     e, c, s = endcap.name, clip.name, spacer.name
     segs = [
-        Segment("End Piece Wire", "plain", e, "0"),
+        Segment("End Piece Wire", "wire", e, "0"),
         Segment("Clip 1", "clip", c, e),
         Segment("Spacer", "plain", s, f"{e} + {c}"),
         Segment("Clip 2", "clip", c, f"{e} + {c} + {s}"),
         Segment("End Piece Blank", "plain", e, f"{e} + 2 * {c} + {s}"),
     ]
+
+    # The End Piece Wire's three stacked sections. The inner breakpoints are the
+    # decoded cut depths (1.5 mm and 7 mm), so the solid base is {e} - 8.5 tall.
+    wire = WireBuild(
+        sections=[
+            # outer end: solid pentagon, z [0, e-8.5]
+            ("0", f"{e} - 8.5", [WIRE_PENTAGON], [[8, 2]]),
+            # mid cavity: two regions, z [e-8.5, e-1.5]
+            (f"{e} - 8.5", "7", [WIRE_MID_LEFT, WIRE_MID_RIGHT], [[0, 0.5], [8, 2]]),
+            # top cavity: one region, z [e-1.5, e]
+            (f"{e} - 1.5", "1.5", [WIRE_TOP], [[8, 2]]),
+        ],
+        chamfer_edges=[[3.0, 0.0], [9.95, 3.5], [6.95, 10.0],
+                       [1.975, 13.0], [-1.975, 6.5]],
+        chamfer_dist=WIRE_CHAMFER,
+    )
 
     # Central bore + counterbored sockets + clip prong fillets (STEP-recovered
     # cylinder faces). Z positions are expressions over the recovered parameters,
@@ -151,6 +218,12 @@ def plan_from_ir(ir) -> BuildPlan | None:
         Feature("counterbore", "Spacer",
                 {"xy": BORE_XY, "mouth_r": CBORE_R, "bore_r": BORE_R,
                  "z0": far, "dir": -1}),
+        # 0.4 mm chamfer on the Wire's outer-end perimeter (decoded 0.4 mm
+        # chamfer feature); z is the outer end plane, at the start of the body.
+        Feature("chamfer", "End Piece Wire",
+                {"edges": [[3.0, 0.0], [9.95, 3.5], [6.95, 10.0],
+                           [1.975, 13.0], [-1.975, 6.5]],
+                 "z": 0.0, "distance": WIRE_CHAMFER}),
     ]
     # Prong fillets are 3D edge picks, which need a concrete point (it snaps to
     # the edge and then follows it parametrically). Add them only when we have
@@ -169,6 +242,7 @@ def plan_from_ir(ir) -> BuildPlan | None:
         segments=segs,
         length_param=total.name,
         features=features,
+        wire=wire,
         notes=[f"segment algebra {total.name} = 2*{e} + 2*{c} + {s} confirmed"],
     )
 

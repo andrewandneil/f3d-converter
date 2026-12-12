@@ -99,6 +99,14 @@ def _build_segmented(d, ir, plan, report):
     # name) so the post-extrude features can target it.
     body_of = {}
     for seg in plan.segments:
+        if seg.profile == "wire" and plan.wire is not None:
+            try:
+                body = _build_wire(d, plan.wire, seg, report)
+                if body:
+                    body_of[seg.name] = body
+            except Exception as e:  # noqa: BLE001
+                report["warnings"].append(f"wire build {seg.name}: {e}")
+            continue
         try:
             res = d.cmd.solid.extrude(
                 sketch=sketch_name[seg.profile], profiles=[{"point": [8, 2]}],
@@ -122,6 +130,37 @@ def _build_segmented(d, ir, plan, report):
 
     for note in plan.notes:
         report.setdefault("plan_notes", []).append(note)
+
+
+def _build_wire(d, wire, seg, report):
+    """Build the End Piece Wire from its three stacked cross-sections.
+
+    Each section is drawn as one sketch (one closed polyline per material region)
+    on XY and extruded over its Z interval: the first section is a new body, the
+    rest join onto it. Returns the created body name (the bore and the outer-end
+    chamfer are applied afterwards as ordinary features). The arc where the mid
+    cavity meets the bore is drawn as a chord; the later full bore cut trims the
+    enclosed sliver, so the section needs no arc."""
+    body = None
+    for i, (start_expr, length_expr, loops, seeds) in enumerate(wire.sections):
+        sk = f"Wire_Section{i + 1}"
+        d.cmd.sketch.create(plane="XY", name=sk)
+        for loop in loops:
+            d.cmd.sketch.line(points=[list(pt) for pt in loop], closed=True)
+        d.cmd.sketch.solve()
+        report["sketches_drawn"] += 1
+        report["segments"] += sum(len(l) for l in loops)
+        res = d.cmd.solid.extrude(
+            sketch=sk, profiles=[{"point": list(pt)} for pt in seeds],
+            start_offset=start_expr, distance=length_expr,
+            direction="positive",
+            operation="new" if i == 0 else "join",
+            name=f"{seg.name}" if i == 0 else f"{seg.name}:sec{i + 1}")
+        report["solids_built"] += 1
+        created = (res or {}).get("created_bodies") or []
+        if created:
+            body = created[0]
+    return body
 
 
 def _apply_feature(d, feat, body):
@@ -153,6 +192,11 @@ def _apply_feature(d, feat, body):
         edges = [[x, y, p["zmid"]] for x, y in p["xy"]]
         d.cmd.solid.fillet(edges=edges, radius=p["r"], body=body,
                            name=f"{feat.body}:prong_fillet")
+    elif feat.kind == "chamfer":
+        z = p["z"]
+        edges = [[x, y, z] for x, y in p["edges"]]
+        d.cmd.solid.chamfer(edges=edges, distance=p["distance"], body=body,
+                            name=f"{feat.body}:chamfer")
 
 
 def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,

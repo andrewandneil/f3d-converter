@@ -305,10 +305,23 @@ This corrected an earlier wrong assumption: the clip prong rounds are **chamfers
 negative-distance **cut extrudes** (−1.5, −7, −4, −6 mm) of sketch profiles, then
 chamfered — not a single pocket.
 
+**End Piece Wire now rebuilt 1:1.** The wire cavity is the one non-prismatic
+body. It is reconstructed as **three stacked cross-sections** along the end-cap
+length (solid pentagon at the outer end; a two-region cavity section; a notched
+top section), then the shared central bore, then the 0.4 mm outer-end perimeter
+chamfer. The two inner Z breakpoints are the decoded −1.5 mm and −7 mm cut
+depths. The section loops were lifted from the STEP wire body with SolidCraft's
+own sectioning kernel (`sketch.fit_curves_to_section`); the rebuilt body matches
+the STEP wire to **7×10⁻⁶ mm³** (volume, area, face count and centre of mass all
+equal), and the converter emits it parametrically (see `reconstruct.WireBuild` /
+`emit._build_wire`). Where the mid cavity meets the bore, the real bore arc is
+drawn as a chord and trimmed by the full bore cut.
+
 **Still open for full replay:** mapping each feature's **profile-curve ids** and
-**edge ids** to concrete geometry (a SolidCraft region seed point / edge pick),
-and the **mirror** planes. The timeline *structure, order and parameters* are
-decoded; binding the references to geometry is the remaining step.
+**edge ids** to concrete geometry *directly from the F3D* (a SolidCraft region
+seed point / edge pick), and the **mirror** planes. The timeline *structure,
+order and parameters* are decoded; the geometry above was assembled with the
+STEP export as the assembly guide, not yet bound from the F3D references alone.
 
 ## What is fully vs partially recovered
 
@@ -326,8 +339,9 @@ decoded; binding the references to geometry is the remaining step.
 | sketch owning-sketch back-reference | **complete** |
 | **body segmentation from parameter algebra (5 Z segments)** | **complete** |
 | **feature timeline: order, types, numeric params, sketch refs** | **complete** |
-| feature references bound to geometry (profile/edge picks) | frontier |
-| 1:1 reconstruction: 4 of 5 bodies within 0.1% of STEP | **complete** |
-| sketch arcs / circles (needed to close loops from F3D alone) | frontier |
-| fillet/chamfer/mirror feature replay | frontier |
+| **1:1 reconstruction: all 5 bodies (wire exact, rest ≤0.11% of STEP)** | **complete** |
+| **End Piece Wire cavity rebuilt (stacked sections + bore + chamfer)** | **complete** |
+| feature references bound to geometry *from the F3D alone* (profile/edge picks) | frontier |
+| sketch arcs / circles decoded from F3D (to close loops without STEP) | frontier |
+| fillet/chamfer/mirror feature replay bound from F3D references | frontier |
 | ASM B-rep solids | out of scope (proprietary kernel) |

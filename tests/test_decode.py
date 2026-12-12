@@ -153,8 +153,10 @@ def test_build_solid_end_to_end(ir):
     report = build_document(ir, out)
     assert report["mode"] == "segmented"
     assert report["parameters_added"] == 4
-    assert report["sketches_drawn"] == 2          # Profile_Plain + Profile_Clip
-    assert report["solids_built"] == 5            # the five Z segments
+    # Profile_Plain + Profile_Clip, plus the 3 stacked End-Piece-Wire sections
+    assert report["sketches_drawn"] == 5
+    # 4 plain/clip segments + 3 wire-section extrudes = 7
+    assert report["solids_built"] == 7
     assert os.path.exists(out)
 
 
@@ -168,11 +170,16 @@ def test_reconstruct_plan_from_parameters(ir):
     names = [s.name for s in plan.segments]
     assert names == ["End Piece Wire", "Clip 1", "Spacer", "Clip 2",
                      "End Piece Blank"]
+    # the outer End Piece Wire is a bespoke stacked-section build; the rest are
+    # the two prismatic cross-sections
     assert [s.profile for s in plan.segments] == \
-        ["plain", "clip", "plain", "clip", "plain"]
+        ["wire", "clip", "plain", "clip", "plain"]
     # the clip segments extrude by clip_width, the spacer by led_spacer_length
     assert plan.segments[1].length_expr == "clip_width"
     assert plan.segments[2].length_expr == "led_spacer_length"
+    # the wire build has its three stacked sections and a perimeter chamfer
+    assert plan.wire is not None
+    assert len(plan.wire.sections) == 3
     # most profile vertices are confirmed present in the decoded F3D geometry
     matched, total, _ = verify_loops_against_decode(
         ir, list(plan.profiles.values()))
