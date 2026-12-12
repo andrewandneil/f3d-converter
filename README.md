@@ -1,92 +1,111 @@
-# f3dconv — Autodesk Fusion `.f3d` → SolidCraft `.sc` converter
+# f3d-converter: Autodesk Fusion `.f3d` → SolidCraft `.sc`
 
-Reverse-engineers the Autodesk Fusion "Neutron" document stored inside an
-`.f3d` file and converts the recovered design into a **parametric SolidCraft
-`.sc` document** that opens directly in SolidCraft.
+`f3dconv` reads an Autodesk Fusion `.f3d` file and rebuilds the design as a
+**parametric SolidCraft `.sc` document**. The goal is that opening the `.sc`
+feels like opening the F3D in Fusion. It does not convert a dead mesh or a
+STEP. It replays Fusion's timeline from the F3D alone, with the same:
 
-This is a clean-room reverse-engineering effort — see
-[`docs/FORMAT.md`](docs/FORMAT.md) for the decoded format specification.
+- **feature order and names** (`Sketch1`, `Extrude3`, `Chamfer2`, `Plane1`, …)
+- **body names**
+- **sketches**:
+  - every point, line, arc and circle, construction and projected geometry
+    included;
+  - Fusion's **geometric constraints**;
+  - **dimensions driven by Fusion's own expressions**, under Fusion's parameter
+    names (`d1`, `d2`, …);
+- **user parameters** with their expressions and dependencies
+- **feature inputs**, also named as in Fusion (extrude distances, fillet radii,
+  one- and two-distance chamfers, mirrors, work planes)
+- **geometry**, checked against Fusion's own STEP exports
+
+This is a clean-room reverse-engineering project. The decoded format is
+documented in [`docs/FORMAT.md`](docs/FORMAT.md).
 
 ## Status
 
+Verified on the two sample designs in `samples/`:
+
+- **`cob_led_assembly.f3d`** (23 timeline items, 5 bodies):
+  - Every body matches the STEP in name, volume and face count.
+  - The boolean difference is empty.
+  - 4 of 5 sketches are fully constrained. The fifth has one free
+    construction-line end, which is also free in the F3D.
+- **`panasonic-ju-455-lever.f3d`** (5 timeline items, including a two-distance
+  chamfer):
+  - The volume matches the STEP.
+  - The sketch is fully constrained.
+
+Changing a parameter (user parameters, sketch dimensions, feature distances)
+rebuilds the model.
+
 | layer | state |
 |---|---|
-| `.f3d` ZIP container + manifests + thumbnail | ✅ complete |
-| Neutron Meta/Bulk framing + type catalog + entity index | ✅ complete |
-| parameter table (auto `d1..dN` + named user parameters) | ✅ complete |
-| **parameter values + expressions (all 76, incl. dependent exprs)** | ✅ complete |
-| **feature extents / extrude distances (expressions)** | ✅ complete |
-| feature census / timeline (sketch, extrude, fillet, chamfer, mirror, …) | ✅ complete |
-| unit systems, component name | ✅ complete |
-| **sketch line geometry on XY (STEP-validated against ground truth)** | ✅ complete |
-| **real vs construction line separation (per-curve flag)** | ✅ complete |
-| **multi-body segment tree, derived from the parameter algebra** | ✅ complete |
-| **1:1 body reconstruction (5 bodies, exact bbox/volume vs STEP)** | ✅ complete |
-| cross-section loop assembly purely from F3D (needs arc decode) | 🔜 frontier |
-| fillet/chamfer/mirror feature replay | 🔜 frontier |
-| ASM B-rep solids (`.smb`) | ⛔ out of scope (proprietary kernel) |
+| `.f3d` container, Neutron Meta/Bulk streams, entity index | complete |
+| parameters: names, values, expressions | complete |
+| timeline: feature kinds, names, order, inputs, body names | complete |
+| ASM SAB B-rep reader (`.smb` feature cache, `.smbh` final bodies) | complete for planes, cylinders, cones, lines, arcs |
+| sketch entities, plane, construction and projected flags | complete |
+| sketch constraints | coincident, concentric, parallel, perpendicular, horizontal, vertical, equal and midpoint all verified; collinear, tangent and symmetry mapped but not seen in the samples |
+| sketch dimensions (linear, diameter, angular) with label positions | complete |
+| extrude, fillet, chamfer, mirror, work-plane replay | complete for the samples |
+| revolve, sweep, loft, shell, patterns, splines | not yet seen in the samples |
 
-The emitter builds the `.sc` through SolidCraft's own API, so output is always a
-valid, openable document. For the sample it reproduces the part **1:1**: the
-recovered **user parameters with their real expressions** (e.g.
-`led_spacer_length = led_total_length - (clip_width*2 + led_end_caps_length*2) = 100 mm`
-with the full dependency graph); **two cross-section sketches** (`Profile_Plain`
-and `Profile_Clip`); and **five named extrudes** (`End Piece Wire`, `Clip 1`,
-`Spacer`, `Clip 2`, `End Piece Blank`) laid out along Z, each bound to the
-parameters by start-offset and distance. The segment order and per-segment
-lengths are read from the decoded parameter algebra
-(`total = 2*end_cap + 2*clip + spacer`, confirmed numerically), and the
-profile-vs-clip assignment from the parameter names — so the model stays fully
-parametric (change `led_total_length` and only the spacer grows). Opened cold in
-SolidCraft the result is **5 bodies**, bounding box `X[-3.95,9.95] Y[-3.25,13]
-Z[0,140]` and volume `17476 mm³`, matching the STEP export body-for-body.
+Known differences that come from SolidCraft, not from the converter:
 
-The one piece not yet assembled purely from the F3D is the cross-section **loop
-ordering**: the decoder reads the sketch's straight lines but not its arcs, so
-the rounded corners leave the line soup open and it can't be chained into closed
-loops unaided — the ordering was recovered with the STEP as a guide. At build
-time every loop vertex is re-checked against the decoded F3D endpoints
-(`reconstruct.verify_loops_against_decode`), so the coordinates are F3D-verified,
-not external geometry. Decoding the sketch arcs + a planar arrangement is the
-remaining step to drop the STEP; fillet/chamfer/mirror replay follows.
+- SolidCraft keeps two coincident fillet faces that Fusion merges into one, so
+  the lever has 12 faces against Fusion's 11. The shape and volume are the
+  same.
+- SolidCraft's topological naming can lose an edge pick after a big upstream
+  edit. For example, editing the cob's `d1` breaks `Chamfer3`.
 
 ## Install
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -e .           # pulls in `solidcraft` for the emitter
+pip install -e .           # pulls in the `solidcraft` package
 ```
 
 ## Use
 
 ```bash
-# Inspect what we can recover from an .f3d:
+# Show the decoded timeline and parameters
 python -m f3dconv.cli inspect path/to/model.f3d
-python -m f3dconv.cli inspect path/to/model.f3d --json > design_ir.json
 
-# Convert to a parametric SolidCraft document:
+# Convert to a parametric SolidCraft document
 python -m f3dconv.cli convert path/to/model.f3d -o out.sc
 ```
 
 ```python
-from f3dconv.decode import decode_f3d
-from f3dconv.emit import build_document
-
-ir = decode_f3d("model.f3d")
-print(ir.coverage())
-build_document(ir, "out.sc")
+from f3dconv import replay
+report = replay.build("model.f3d", "/abs/path/out.sc")
+print(report["features"], report["sketches"], report["warnings"])
 ```
+
+SolidCraft only writes inside the folders it allows, such as its recovery
+folder and the current project, so give an absolute output path inside one of
+them.
 
 ## Layout
 
 ```
 f3dconv/
-  container.py   .f3d ZIP + manifest parsing
-  neutron.py     Neutron Meta/Bulk structural decoder (catalog, params, census)
-  decode.py      orchestrator: .f3d -> DesignIR
-  ir.py          kernel-neutral intermediate representation
-  emit.py        DesignIR -> parametric .sc via the SolidCraft API
-  cli.py         command line
-docs/FORMAT.md   reverse-engineered .f3d / Neutron specification
-tests/
+  container.py    .f3d ZIP and manifest parsing
+  neutron.py      Neutron Meta/Bulk decoder (catalog, parameters, census)
+  fusion.py       timeline features, bodies, parameters, B-rep cache
+  sab.py          ASM SAB binary B-rep reader
+  sketchdb.py     Fusion sketch entities, constraints, dimensions
+  sketch_emit.py  rebuilds a decoded sketch in SolidCraft
+  replay.py       replays the timeline into a SolidCraft document
+  cli.py          command line
+  emit.py, decode.py, reconstruct.py, ir.py, geometry.py
+                  the earlier STEP-guided emitter (`convert --legacy`)
+docs/FORMAT.md    the reverse-engineered .f3d / Neutron specification
+tests/            pytest suite (needs SolidCraft)
+samples/          the two verified sample designs
 ```
+
+## Disclaimer
+
+Not affiliated with or endorsed by Autodesk. "Autodesk" and "Fusion" are
+trademarks of Autodesk, Inc. This project reads files for interoperability
+only.
