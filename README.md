@@ -18,19 +18,22 @@ This is a clean-room reverse-engineering effort — see
 | **feature extents / extrude distances (expressions)** | ✅ complete |
 | feature census / timeline (sketch, extrude, fillet, chamfer, mirror, …) | ✅ complete |
 | unit systems, component name | ✅ complete |
-| **sketch line geometry (type codes decoded, real coords)** | ✅ lines complete |
-| **per-sketch plane frames + grouping (XZ/YZ/rotated)** | ✅ orientation complete |
-| exact plane origins, arc/circle typing, closed profiles | 🟡 partial |
-| feature replay (bind extrudes to profiles, topology naming) | 🔜 frontier |
+| **sketch line geometry on XY (STEP-validated against ground truth)** | ✅ complete |
+| **real vs construction line separation (per-curve flag)** | ✅ complete |
+| **solid: profile extruded by a recovered length parameter** | ✅ builds a parametric body |
+| per-body extrude extents, fillet/chamfer/mirror replay | 🔜 frontier |
 | ASM B-rep solids (`.smb`) | ⛔ out of scope (proprietary kernel) |
 
 The emitter builds the `.sc` through SolidCraft's own API, so output is always a
 valid, openable document. It carries the recovered **user parameters with their
 real expressions** — verified evaluating correctly in SolidCraft, e.g.
 `led_spacer_length = led_total_length - (clip_width*2 + led_end_caps_length*2) = 100 mm`
-with the full dependency graph — plus the **decoded sketch line geometry**
-(92 segments in the sample, lengths matching the dimensions). Per-sketch plane
-separation and arc typing to form closed profiles are the next phase.
+with the full dependency graph — the **decoded sketch line geometry** (validated
+against a STEP export: the lines overlay the real cross-section, with construction
+lines flagged), and a **real extruded solid**: the profile swept along Z by a
+recovered length parameter (`led_total_length = 140 mm` in the sample), so
+changing the parameter re-lengths the body. Replaying the per-body extents and
+the fillet/chamfer/mirror features is the next phase.
 
 ## Install
 

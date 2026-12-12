@@ -133,3 +133,24 @@ def test_unit_systems(ir):
 
 def test_brep_blobs(ir):
     assert len(ir.brep_files) == 2
+
+
+def test_primary_length_selection(ir):
+    from f3dconv.emit import _primary_length
+    # prefers the overall-length user parameter
+    assert _primary_length(ir) == "led_total_length"
+
+
+def test_build_solid_end_to_end(ir):
+    # Full emit: parameters + sketch + extruded solid, through SolidCraft.
+    # Saved inside the project tree (the SolidCraft session sandboxes writes).
+    pytest.importorskip("solidcraft")
+    from f3dconv.emit import build_document
+    out_dir = os.path.join(os.path.dirname(__file__), "..", "scratch")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.abspath(os.path.join(out_dir, "test_build.sc"))
+    report = build_document(ir, out)
+    assert report["parameters_added"] == 4
+    assert report["sketches_drawn"] == 1
+    assert report["solids_built"] == 1
+    assert os.path.exists(out)
