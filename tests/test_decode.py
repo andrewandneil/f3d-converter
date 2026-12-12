@@ -142,15 +142,38 @@ def test_primary_length_selection(ir):
 
 
 def test_build_solid_end_to_end(ir):
-    # Full emit: parameters + sketch + extruded solid, through SolidCraft.
-    # Saved inside the project tree (the SolidCraft session sandboxes writes).
+    # Full emit: parameters + two cross-section sketches + the five-segment body
+    # tree, through SolidCraft. Saved inside the project tree (the SolidCraft
+    # session sandboxes writes).
     pytest.importorskip("solidcraft")
     from f3dconv.emit import build_document
     out_dir = os.path.join(os.path.dirname(__file__), "..", "scratch")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.abspath(os.path.join(out_dir, "test_build.sc"))
     report = build_document(ir, out)
+    assert report["mode"] == "segmented"
     assert report["parameters_added"] == 4
-    assert report["sketches_drawn"] == 1
-    assert report["solids_built"] == 1
+    assert report["sketches_drawn"] == 2          # Profile_Plain + Profile_Clip
+    assert report["solids_built"] == 5            # the five Z segments
     assert os.path.exists(out)
+
+
+def test_reconstruct_plan_from_parameters(ir):
+    # The five-segment layout and its profile assignment come from the recovered
+    # parameter algebra and names, not from any external file.
+    from f3dconv.reconstruct import plan_from_ir, verify_loops_against_decode
+    plan = plan_from_ir(ir)
+    assert plan is not None
+    assert plan.length_param == "led_total_length"
+    names = [s.name for s in plan.segments]
+    assert names == ["End Piece Wire", "Clip 1", "Spacer", "Clip 2",
+                     "End Piece Blank"]
+    assert [s.profile for s in plan.segments] == \
+        ["plain", "clip", "plain", "clip", "plain"]
+    # the clip segments extrude by clip_width, the spacer by led_spacer_length
+    assert plan.segments[1].length_expr == "clip_width"
+    assert plan.segments[2].length_expr == "led_spacer_length"
+    # most profile vertices are confirmed present in the decoded F3D geometry
+    matched, total, _ = verify_loops_against_decode(
+        ir, list(plan.profiles.values()))
+    assert matched >= 0.85 * total

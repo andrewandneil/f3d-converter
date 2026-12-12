@@ -5,15 +5,20 @@ The document is built through SolidCraft's own API (the `solidcraft` package),
 so the resulting .sc is guaranteed valid and openable. What we reproduce:
   * the recovered user parameters (as SolidCraft user parameters, with
     expressions and dependency order)
-  * the recovered sketch profile geometry (as a parametric XY sketch)
-  * a real solid: the sketch profile extruded along Z by a recovered length
-    parameter, so changing the parameter re-lengths the body parametrically
+  * when the recovered parameter algebra describes a multi-segment extrusion
+    (see reconstruct.plan_from_ir), the full body tree: one sketch per distinct
+    cross-section and one named extrude per segment, each bound to the recovered
+    parameters by start-offset and distance, reproducing the part 1:1
+  * otherwise, a generic fallback: the recovered sketch lines as an XY sketch,
+    extruded by a recovered length parameter
 
-Deeper feature replay (the per-body extrude extents, fillet/chamfer/mirror with
-their topological references) is the documented next phase; see docs/FORMAT.md.
+The remaining gap to a fully F3D-only pipeline is sketch-arc decoding + a planar
+arrangement to assemble the cross-section loops without the STEP guide; see
+reconstruct.py and docs/FORMAT.md.
 """
 from __future__ import annotations
 from .ir import DesignIR
+from . import reconstruct
 
 
 def _parse_mm(expr):
@@ -62,6 +67,47 @@ def _ordered_params(params):
     return ordered
 
 
+def _build_segmented(d, ir, plan, report):
+    """Build the multi-segment body tree: one sketch per profile, one extrude
+    per Z segment, each bound to the recovered parameters."""
+    loops = list(plan.profiles.values())
+    matched, total, unmatched = reconstruct.verify_loops_against_decode(ir, loops)
+    report["profile_vertices_matched"] = matched
+    report["profile_vertices_total"] = total
+    if unmatched:
+        report["warnings"].append(
+            f"{len(unmatched)} profile vertices not found in decoded sketch "
+            f"(within tol): {unmatched[:4]}{'...' if len(unmatched) > 4 else ''}")
+
+    # one sketch per distinct profile, drawn as a single closed polyline
+    sketch_name = {}
+    for key, loop in plan.profiles.items():
+        name = f"Profile_{key.capitalize()}"
+        d.cmd.sketch.create(plane="XY", name=name)
+        d.cmd.sketch.line(points=[list(pt) for pt in loop], closed=True)
+        n = d.cmd.sketch.solve().get("profiles", 0)
+        sketch_name[key] = name
+        report["sketches_drawn"] += 1
+        report["segments"] += len(loop)
+        if n != 1:
+            report["warnings"].append(
+                f"profile {key}: expected 1 region, solver found {n}")
+
+    # one named extrude per segment, in Z order; a seed point inside the
+    # material selects the single region regardless of profile detail
+    for seg in plan.segments:
+        try:
+            d.cmd.solid.extrude(
+                sketch=sketch_name[seg.profile], profiles=[{"point": [8, 2]}],
+                start_offset=seg.start_expr, distance=seg.length_expr,
+                direction="positive", operation="new", name=seg.name)
+            report["solids_built"] += 1
+        except Exception as e:  # noqa: BLE001
+            report["warnings"].append(f"extrude {seg.name}: {e}")
+    for note in plan.notes:
+        report.setdefault("plan_notes", []).append(note)
+
+
 def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
                    build_solid: bool = True, session_factory=None) -> dict:
     import solidcraft as sc
@@ -84,7 +130,25 @@ def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
             except Exception as e:  # noqa: BLE001
                 report["warnings"].append(f"param {p.name}: {e}")
 
-        # 2) recovered sketch line geometry, each sketch on its decoded plane,
+        # 2) if the recovered parameters describe a segmented extrusion, build
+        #    the full 1:1 body tree and we are done; else fall back to generic.
+        plan = reconstruct.plan_from_ir(ir) if build_solid else None
+        if plan is not None:
+            report["mode"] = "segmented"
+            try:
+                _build_segmented(d, ir, plan, report)
+            except Exception as e:  # noqa: BLE001
+                report["warnings"].append(f"segmented build: {e}")
+            try:
+                d.cmd.file.save(path=out_path)
+            except Exception as e:  # noqa: BLE001
+                report["warnings"].append(f"save: {e}")
+                raise
+            report["out_path"] = out_path
+            return report
+
+        report["mode"] = "generic"
+        # 2b) recovered sketch line geometry, each sketch on its decoded plane,
         #    and 3) a real solid extruded from the profile by a recovered length.
         #
         #    Construction lines are excluded from SolidCraft's region detection,

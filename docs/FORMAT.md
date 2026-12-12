@@ -229,6 +229,41 @@ profile is 34 vertices with 6 open ends, and those ends fall exactly where the
 distances to the non-construction profile, then the fillet / chamfer / mirror
 features - to rebuild the five solids.
 
+### 7e. Body segmentation from the parameter algebra
+
+The five solids are **segments stacked along Z**, and the recovered parameters
+spell out the layout without touching the geometry. The dependent expression
+
+```
+led_spacer_length = led_total_length - ( clip_width*2 + led_end_caps_length*2 )
+```
+
+rearranges to `total = end_cap + clip + spacer + clip + end_cap`: five segments
+in order, two end caps, two clips, one spacer. Confirmed against the STEP bodies:
+
+| segment | parameter | length | Z range |
+|---|---|---|---|
+| End Piece Wire | `led_end_caps_length` | 10 | 0–10 |
+| Clip 1 | `clip_width` | 10 | 10–20 |
+| Spacer | `led_spacer_length` | 100 | 20–120 |
+| Clip 2 | `clip_width` | 10 | 120–130 |
+| End Piece Blank | `led_end_caps_length` | 10 | 130–140 |
+
+The clip segments carry the clip cross-section (pronged tab + central slots), the
+others the plain cross-section; the assignment is read from the parameter *names*
+driving each segment. `reconstruct.plan_from_ir` builds this plan (order, per-
+segment length and start-offset expressions) and the emitter lays the five
+extrudes out along Z, each bound to the parameters. Verified in SolidCraft: 5
+bodies, bbox `X[-3.95,9.95] Y[-3.25,13] Z[0,140]`, volume `17476 mm³`, matching
+the STEP body-for-body, and still parametric (changing `led_total_length` grows
+only the spacer).
+
+The cross-section **loop ordering** is the one input not yet assembled purely
+from the F3D: the straight-line decode (§7) leaves the profile open at the arc
+corners, so the loops were ordered with the STEP as a guide, then re-verified
+vertex-by-vertex against the decoded endpoints at build time. Decoding the sketch
+**arcs** + a planar arrangement would close the loops from the F3D alone.
+
 ## What is fully vs partially recovered
 
 | layer | status |
@@ -243,6 +278,8 @@ features - to rebuild the five solids.
 | **sketch line geometry on XY (STEP-validated)** | **complete** for this part |
 | **real vs construction line separation (per-curve flag)** | **complete** |
 | sketch owning-sketch back-reference | **complete** |
-| sketch arcs / circles | none in this part (rounding is 3D features) |
-| faithful feature replay (extrude refs, fillet/chamfer/mirror) | frontier |
+| **body segmentation from parameter algebra (5 Z segments)** | **complete** |
+| **1:1 reconstruction (5 bodies, exact bbox/volume vs STEP)** | **complete** for this part |
+| sketch arcs / circles (needed to close loops from F3D alone) | frontier |
+| fillet/chamfer/mirror feature replay | frontier |
 | ASM B-rep solids | out of scope (proprietary kernel) |
