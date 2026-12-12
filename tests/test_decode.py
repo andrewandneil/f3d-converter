@@ -67,6 +67,16 @@ def test_sketch_points_recovered(ir):
     assert cov["sketch_points_recovered"] > 50
 
 
+def test_line_segments_decoded(ir):
+    segs = ir.sketches[0].segments
+    assert len(segs) >= 50
+    # decoded line lengths must match recovered dimension values
+    import math
+    lengths = {round(math.hypot(s.x1 - s.x0, s.y1 - s.y0), 2) for s in segs}
+    for expected in (13.0, 7.25, 4.2, 2.62, 0.55):
+        assert any(abs(l - expected) < 0.02 for l in lengths), expected
+
+
 def test_unit_systems(ir):
     assert "MMKS" in ir.unit_systems
 

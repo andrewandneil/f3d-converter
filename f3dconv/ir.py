@@ -22,9 +22,19 @@ class SketchPoint:
 
 
 @dataclass
+class LineSeg:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    construction: bool = False
+
+
+@dataclass
 class Sketch:
     index: int
     points: list[SketchPoint] = field(default_factory=list)
+    segments: list[LineSeg] = field(default_factory=list)
     x_range: tuple[float, float] | None = None
     y_range: tuple[float, float] | None = None
 
@@ -68,7 +78,8 @@ class DesignIR:
             "feature_census": self.feature_census,
             "catalog_types": len(self.catalog),
             "bodies": self.body_count,
-            "sketches_with_geometry": sum(1 for s in self.sketches if s.points),
+            "sketches_with_geometry": sum(1 for s in self.sketches if s.points or s.segments),
             "sketch_points_recovered": sum(len(s.points) for s in self.sketches),
+            "line_segments_decoded": sum(len(s.segments) for s in self.sketches),
             "brep_files": len(self.brep_files),
         }

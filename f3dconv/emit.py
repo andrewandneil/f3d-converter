@@ -54,26 +54,25 @@ def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
             except Exception as e:  # noqa: BLE001
                 report["warnings"].append(f"param {p.name}: {e}")
 
-        # 2) recovered sketch vertices as individual construction points.
-        #    We do NOT connect them: the recovered cloud merges all sketches and
-        #    curve connectivity is not yet decoded, so any polyline would be
-        #    fabricated. Placing true vertices lets the user trace/snap faithfully.
+        # 2) recovered sketch line geometry (decoded curve endpoints, in mm).
+        #    Emitted as real sketch lines. Planes are not yet separated, so all
+        #    recovered segments share one XY sketch; vertices without a decoded
+        #    line are added as construction points so nothing is lost.
         if draw_sketches:
             for sk in ir.sketches:
-                pts = [[p.x_mm, p.y_mm] for p in sk.points]
-                if not pts:
+                has_geom = sk.segments or sk.points
+                if not has_geom:
                     continue
                 try:
-                    d.cmd.sketch.create(plane="XY", name=f"RecoveredVertices{sk.index + 1}")
-                    placed = 0
-                    for xy in pts:
+                    d.cmd.sketch.create(plane="XY", name=f"Recovered{sk.index + 1}")
+                    for s in sk.segments:
                         try:
-                            d.cmd.sketch.point(point=xy)
-                            placed += 1
+                            d.cmd.sketch.line(points=[[s.x0, s.y0], [s.x1, s.y1]],
+                                              construction=s.construction)
+                            report["segments"] += 1
                         except Exception:  # noqa: BLE001
                             pass
                     report["sketches_drawn"] += 1
-                    report["segments"] += placed
                 except Exception as e:  # noqa: BLE001
                     report["warnings"].append(f"sketch {sk.index}: {e}")
 

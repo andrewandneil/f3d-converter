@@ -118,17 +118,23 @@ def decode_f3d(path: str) -> DesignIR:
     ir.component_name = _component_name(bulk)
 
     # sketch geometry between SketchesRoot and BodiesRoot
+    from .geometry import extract_line_segments
+    from .ir import LineSeg
     sk_root = bulk.find(b"SketchesRoot")
     bd_root = bulk.find(b"BodiesRoot")
     if sk_root != -1 and bd_root != -1 and bd_root > sk_root:
         pts = extract_sketch_points(bulk, sk_root, bd_root)
-        if pts:
+        segs = extract_line_segments(bulk, sk_root, bd_root)
+        if pts or segs:
             xs = [p.x_mm for p in pts]; ys = [p.y_mm for p in pts]
-            sk = Sketch(index=0, points=pts,
-                        x_range=(min(xs), max(xs)), y_range=(min(ys), max(ys)))
+            sk = Sketch(
+                index=0, points=pts,
+                segments=[LineSeg(s.x0, s.y0, s.x1, s.y1, s.construction) for s in segs],
+                x_range=(min(xs), max(xs)) if xs else None,
+                y_range=(min(ys), max(ys)) if ys else None)
             ir.sketches.append(sk)
         ir.notes.append(
-            "sketch geometry recovered as a merged point cloud; per-sketch grouping "
-            "and curve typing require the Fusion geometry schema (future work)")
+            "line segments decoded with real coordinates (lengths match recovered "
+            "dimensions); per-sketch plane grouping and arc/circle typing are future work")
 
     return ir

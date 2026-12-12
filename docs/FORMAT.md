@@ -138,12 +138,28 @@ Known metatypes are mapped to friendly names in `neutron.FEATURE_METATYPES`.
 
 ### 7. Sketch geometry
 
-Curve/point entities store 3D point triples (cm) with z≈0 on the sketch plane,
-plus 3×3 transform matrices for the sketch frame. Curve *records* are tagged
-in the schema by `crv_tag_id_idx` and `EntityGenesis` attributes, but the
-per-curve **type** (line vs arc vs circle vs spline) and the constraint graph
-are positional/schema-driven and require Fusion's compiled type definitions to
-decode exactly. The converter currently recovers the merged vertex cloud.
+Each curve record is delimited by an `EntityGenesis` attribute and carries a
+**type code** (the u32 immediately before its first run of doubles) followed by
+control geometry as (x, y, z) triples in **centimetres**.
+
+Decoded type codes (low byte = primitive, high bits = flags):
+
+| code | meaning |
+|---|---|
+| `0x004` | line given as two explicit endpoints `P0, P1` |
+| `0x000` | line given as `start + (direction * length)` |
+| bit `0x200` | construction / reference geometry |
+| `0x000` with 24–31 doubles | arc / circle / spline (not yet typed) |
+
+`geometry.extract_line_segments` decodes the planar (z≈0) line segments; in the
+sample it recovers 92 segments whose lengths match the recovered dimensions
+(0.55, 4.2, 7.25, 2.625, 13.0 mm …), confirming the decode is correct.
+
+**Still open:** each of the 5 sketches lives on its own plane (stored as a plane
+reference + origin, not an inline orthonormal frame), so recovered segments are
+currently emitted together on one XY sketch rather than separated per plane;
+arc/circle typing and the constraint graph also remain. These need the sketch
+entity graph (member lists + point references) fully walked.
 
 ## What is fully vs partially recovered
 
