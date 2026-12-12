@@ -1,0 +1,141 @@
+# The Autodesk Fusion `.f3d` format (reverse-engineered)
+
+This document records what this project has reverse-engineered about how Fusion
+stores a parametric design in a `.f3d` file. It is derived purely from
+inspecting sample files; nothing here comes from Autodesk documentation or SDKs.
+
+## 1. Container
+
+`.f3d` is a **ZIP** archive (stored, uncompressed). Caveat: asset folder names
+contain literal brackets, e.g. `FusionAssetName[Active]/`, which shell `unzip`
+treats as a glob — extract with a real ZIP library.
+
+```
+Manifest.dat                         document header: "FusionDocType", ".f3d", doc GUIDs
+Properties.dat                       (near-empty)
+FusionAssetName[Active]/
+    Manifest.dat                     asset header: lists the segments
+    FusionDesignSegmentType1/
+        MetaStream.dat               the type catalog / entity index  (see §3)
+        BulkStream.dat               the serialized parametric document (see §4)
+    FusionACTSegmentType1/           appearance/material/transform table
+        MetaStream.dat, BulkStream.dat
+    Breps.BlobParts/
+        BREP.<guid>.smb  / .smbh     evaluated geometry: Autodesk ShapeManager (ASM) binary
+    ProteinAssets.BlobParts/*.protein   materials (themselves nested ZIPs)
+    Previews/small.png               256x256 thumbnail
+    DesignConfigurationTable.BlobParts/  configurations
+```
+
+A design is stored **twice**: the editable *feature recipe* (Neutron streams)
+and the evaluated *B-rep solids* (ASM `.smb`). The `.smb` files begin
+`ASM BinaryFile ... Autodesk Neutron  ASM 231.5.1.65535` — the same kernel
+Inventor uses. ASM is proprietary and is **not** decoded by this project.
+
+## 2. The "Neutron" document model
+
+The parametric document is an object graph of **entities**, each with a 32-bit
+entity id. Entities have a *type* (named like `MSketch`, `Geometry`,
+`CommonData`, `Component`, `Body`, `Fusion`). The graph is split across two
+files: a **MetaStream** catalog and a **BulkStream** payload.
+
+Primitive encodings used throughout:
+
+| encoding | layout |
+|---|---|
+| length-prefixed ASCII | `u32 len` + `len` bytes |
+| length-prefixed UTF-16 | `u32 char_count` + `2*count` bytes LE |
+| schema/class version | 3-digit ASCII string (`"321"`, `"430"`) stamped per record |
+| double | raw little-endian IEEE-754 |
+| entity reference | `0x01` tag + `u64` id |
+
+**Internal length unit is centimetre.** Multiply by 10 for millimetres.
+
+## 3. MetaStream — the type catalog
+
+A sequence of type sections. For each entity *type* it stores the human type
+name followed by a sorted table of the entity ids of that type:
+
+```
+[u32 namelen][type name ascii]
+[u32 count][count * u64 entity_id]        # strictly increasing
+```
+
+(Chained schema GUID pairs and base-type references surround these; the
+converter locates the `name -> id-table` pairs robustly rather than modelling
+the full grammar.) Recovered catalog for the sample file:
+
+```
+Geometry 595   MSketch 112   CommonData 204   Component 7   Body 13   ...
+```
+
+The BulkStream stores each type's records in this same sorted-id order, so the
+MetaStream is the index that lets a reader locate any entity.
+
+Also present: an `EntityTracking` section = `u32 count` + `count * u64 ids`.
+
+## 4. BulkStream — the payload
+
+A flat stream of versioned, length-prefixed records. Notable regions (in order):
+
+| marker | contents |
+|---|---|
+| `AssetSettings`, `ProteinAssetManager` | document settings, material manager |
+| `ComponentsRoot` | component tree root |
+| **parameter table** | see §5 |
+| metatype registry | feature-type histogram, see §6 |
+| `...UnitSystemName` blocks | CmMKS / MmMKS / MMKS / InchImperial / Imperial / Custom |
+| `ComponentInstancesRoot`, `rootInstance` | assembly instances |
+| `NamedTrackedEntitySet` | named tracked entities |
+| `SketchesRoot` | sketch geometry (curves as point triples, z≈0) |
+| `BodiesRoot`, `body_recipe_data` | body recipes referencing the ASM blobs |
+
+### 5. Parameter table
+
+```
+[u32 count]
+repeat count:
+    [u32 namelen][utf16 name]      # "d1".."d76" auto-dims + named user params
+    0x01 [u64 entity_id]
+    [u16 0]                        # flags
+```
+
+The parameter's **value / expression** lives in the referenced parameter
+entity (versioned `"430"`-style records) — locating and decoding those values
+is not yet complete. Sample file: 76 parameters, 4 named user parameters
+(`clip_width`, `led_spacer_length`, `led_end_caps_length`, `led_total_length`).
+
+### 6. Feature census (timeline type histogram)
+
+```
+[u32 ntypes]
+repeat ntypes:
+    [u32 namelen][metatype name ascii]   # e.g. "DcExtrudeFeatureMetaType"
+    [u64 count]
+```
+
+Sample: sketch×5, extrude×9, chamfer×4, mirror×3, fillet×1, work_plane×1.
+Known metatypes are mapped to friendly names in `neutron.FEATURE_METATYPES`.
+
+### 7. Sketch geometry
+
+Curve/point entities store 3D point triples (cm) with z≈0 on the sketch plane,
+plus 3×3 transform matrices for the sketch frame. Curve *records* are tagged
+in the schema by `crv_tag_id_idx` and `EntityGenesis` attributes, but the
+per-curve **type** (line vs arc vs circle vs spline) and the constraint graph
+are positional/schema-driven and require Fusion's compiled type definitions to
+decode exactly. The converter currently recovers the merged vertex cloud.
+
+## What is fully vs partially recovered
+
+| layer | status |
+|---|---|
+| container, manifests, thumbnail, brep blob list | **complete** |
+| Neutron framing + type catalog + entity index | **complete** |
+| parameter names (auto + user) | **complete** |
+| feature census / timeline types + counts | **complete** |
+| unit systems, component name | **complete** |
+| sketch vertices (point cloud, mm) | partial (no per-sketch grouping / curve typing) |
+| parameter values & expressions | not yet (entity-schema dependent) |
+| faithful feature replay (exact curves, extrude refs, topology naming) | frontier |
+| ASM B-rep solids | out of scope (proprietary kernel) |
