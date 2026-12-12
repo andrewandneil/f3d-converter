@@ -341,6 +341,10 @@ class Model:
                 dbl = [t for t in r.tokens[3:] if type(t) is float]
                 s = Surface("cone", self._s(self.f(r, 0)), tuple(self.f(r, 1)),
                             self._s(self.f(r, 2)), dbl[0], dbl[1], dbl[2])
+            elif r.type == "sphere-surface":
+                s = Surface("sphere", self._s(self.f(r, 0)))
+                s.r = float(self.f(r, 1)) * self.scale
+                s.uvdir, s.pole = tuple(self.f(r, 2)), tuple(self.f(r, 3))
             elif r.type == "torus-surface":
                 s = Surface("torus", self._s(self.f(r, 0)), tuple(self.f(r, 1)))
                 s.major_r = float(self.f(r, 2)) * self.scale

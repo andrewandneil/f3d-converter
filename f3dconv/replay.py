@@ -1625,8 +1625,12 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"component {self.D.component}: {e}")
         marker = None
+        inserted = False
         for f in self.order():
             if f.rolled_back and marker is None:
+                # inserted designs go in before the marker, as computed
+                self.inserts()
+                inserted = True
                 marker = self._last_feature()
             try:
                 if f.kind == "sketch":
@@ -1645,6 +1649,8 @@ class Replay:
                     self.rep["warnings"].append(f"{f.name}: unsupported feature type")
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"{f.name}: {e}")
+        if not inserted:
+            self.inserts()
         if marker is not None:
             # Fusion's timeline marker: the features after it are in the
             # timeline but not computed
@@ -1654,6 +1660,65 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
+
+    def inserts(self):
+        """Inserted (XRef) designs: their components in place, their bodies
+        imported from the blobs Fusion keeps (as STEP; SolidCraft does not
+        read ASM). Only the active configuration's, under the timeline's
+        component."""
+        import tempfile
+        from . import container, xref
+        try:
+            bulk = container.open_f3d(self.D.path).design.bulk
+            placed = xref.find(bulk)
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"inserted designs: {e}")
+            return
+        top = self.D.component
+        placed = [p for p in placed if p.ancestors and (top is None or p.ancestors[0] == top)]
+        if not placed:
+            return
+        # a folder the session may read: beside the output (removed after)
+        tmp = tempfile.mkdtemp(prefix=".f3dconv-xref-", dir=getattr(self, "work_dir", None))
+        self.tmp_dirs = getattr(self, "tmp_dirs", []) + [tmp]
+        try:
+            steps = xref.write_steps(self.D.path, placed, tmp)
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"inserted designs: {e}")
+            return
+        # where each component is in SolidCraft (world, cm): an empty one is
+        # made where its parent is
+        world = {top: xref.IDENTITY} if top else {}
+        done = []
+        for p in placed:
+            parent = p.ancestors[-1]
+            if parent not in world:
+                self.rep["warnings"].append(f"{p.name}: its parent {parent} was not made")
+                continue
+            m = xref.mat_mul(xref.mat_inv(world[parent]), p.matrix)
+            mat = [[m[4 * r], m[4 * r + 1], m[4 * r + 2], m[4 * r + 3] * 10] for r in range(3)]
+            try:
+                if p.comp in steps:
+                    path, wrote, skipped = steps[p.comp]
+                    # a STEP file goes into the active component
+                    self.d.cmd.component.activate(component=parent)
+                    self.d.cmd.file.insert_step(path=path, name=p.name, matrix=mat,
+                                                tolerance=1e-6)
+                    world[p.name] = p.matrix
+                    for nm, why in skipped:
+                        self.rep["warnings"].append(f"{p.name}: {nm} not converted ({why})")
+                else:
+                    self.d.cmd.component.create(name=p.name, parent=parent, activate=False)
+                    world[p.name] = world[parent]
+                done.append(p.name)
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"{p.name}: {str(e)[:160]}")
+        if top:
+            try:
+                self.d.cmd.component.activate(component=top)
+            except Exception:  # noqa: BLE001
+                pass
+        self.rep["inserted"] = done
 
     def _last_feature(self):
         """How many features SolidCraft's timeline holds now, or None."""
@@ -1802,7 +1867,15 @@ def build(path: str, out_path: str, session_factory=None) -> dict:
             d.cmd.parameters.add(name=p.name, expression=p.expression,
                                  comment="from F3D")
             report["parameters_added"] += 1
-        Replay(design, d, report).run()
-        d.cmd.file.save(path=out_path)
+        import os
+        import shutil
+        rp = Replay(design, d, report)
+        rp.work_dir = os.path.dirname(os.path.abspath(out_path))
+        try:
+            rp.run()
+            d.cmd.file.save(path=out_path)
+        finally:
+            for t in getattr(rp, "tmp_dirs", []):
+                shutil.rmtree(t, ignore_errors=True)
     report["out_path"] = out_path
     return report
