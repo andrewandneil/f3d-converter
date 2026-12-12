@@ -36,7 +36,12 @@ class F3DContainer:
         for n, s in self.segments.items():
             if n.startswith("FusionDesignSegment"):
                 return s
-        return None
+        # newer files name the design segment's folder after the design
+        # ("Design1"); its type is only in the asset manifest. It is the one
+        # segment that is neither the ACT nor the Browser segment.
+        rest = [s for n, s in self.segments.items()
+                if s.bulk and not n.startswith(("FusionACTSegment", "FusionBrowserSegment"))]
+        return max(rest, key=lambda s: len(s.bulk)) if rest else None
 
 
 def open_f3d(path: str) -> F3DContainer:
