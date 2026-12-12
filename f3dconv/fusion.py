@@ -52,6 +52,9 @@ class Feature:
     sketch: int | None = None         # sketch entity id (extrudes; sketch itself)
     face_ref: bool = False            # references a model face (mirror plane)
     param_names: dict = field(default_factory=dict)  # role tag -> Fusion name (d32)
+    rec: int | None = None            # primary record (holds the type marker)
+    spec: object = None               # features.ExtrudeSpec for extrudes
+    suppressed: bool = False
 
     @property
     def name(self):
@@ -127,12 +130,10 @@ def parse_features(bulk: bytes):
     feats = []
     for k, (off, m) in enumerate(marks):
         s = off + 4 + 2 * len(m)
-        ordinal = struct.unpack_from("<I", bulk, s)[0]
-        eid = struct.unpack_from("<Q", bulk, s + 20)[0] if bulk[s + 19] == 1 else None
-        st = struct.unpack_from("<i", bulk, s + 31)[0]
+        from .features import feature_header
+        ordinal, eid, _, st = feature_header(bulk, s)
         end = marks[k + 1][0] if k + 1 < len(marks) else len(bulk)
-        feats.append(Feature(kinds.get(m, m.lower()), ordinal, eid,
-                             None if st < 0 else st, off, end))
+        feats.append(Feature(kinds.get(m, m.lower()), ordinal, eid, st, off, end))
 
     # strings per feature span: parameters, guids, created body names, sketch refs
     strs = _utf16_strings(bulk, min(f.offset for f in feats) - 20000 if feats else 0,
@@ -146,6 +147,8 @@ def parse_features(bulk: bytes):
             for t in range(j + 1, min(j + 8, len(strs))):
                 if strs[t][1].startswith("PrismMaterial") and not strs[t][1].endswith("Prism-256"):
                     name = strs[t + 1][1]
+                    if not _plain_name(name):
+                        break
                     if guid:
                         bodies[guid.rstrip("$")] = name
                     owner = max((f for f in feats if f.offset < o), default=None,
@@ -254,8 +257,10 @@ def face_plane(face: sab.Face):
 def arc_points(e: sab.Edge, n=24):
     """Polyline of an edge (lines: its two ends; arcs: sampled)."""
     c = e.curve
+    if c is not None and c.kind == "spline" and getattr(c, "poles", None):
+        return _spline_edge_points(e, max(n, 64))
     if c is None or c.kind not in ("circle", "ellipse") or c.major is None:
-        return [e.start, e.end]           # lines, and splines by their chord
+        return [e.start, e.end]           # lines (and undecoded curves by their chord)
     ax = unit(c.major)
     r = c.radius
     nn = unit(c.dir)
@@ -271,6 +276,39 @@ def arc_points(e: sab.Edge, n=24):
         out.append(add(c.point, add(mul(ax, r * math.cos(t)), mul(by, r * math.sin(t)))))
     if e.sense_reversed:
         out.reverse()
+    return out
+
+
+def bspline_point(c, u):
+    """De Boor evaluation of a (rational) B-spline curve at u."""
+    p, kn, P = c.degree, c.knots, c.poles
+    W = c.weights or [1.0] * len(P)
+    u = min(max(u, kn[p]), kn[len(P)])
+    k = next((i for i in range(p, len(P)) if kn[i] <= u < kn[i + 1]), len(P) - 1)
+    d = [tuple(x * W[j] for x in P[j]) + (W[j],) for j in range(k - p, k + 1)]
+    for r in range(1, p + 1):
+        for j in range(p, r - 1, -1):
+            i = j + k - p
+            den = kn[i + p - r + 1] - kn[i]
+            a = 0.0 if den == 0 else (u - kn[i]) / den
+            d[j] = tuple((1 - a) * x + a * y for x, y in zip(d[j - 1], d[j]))
+    h = d[p]
+    return tuple(x / h[3] for x in h[:3])
+
+
+def _spline_edge_points(e, n):
+    """The part of a spline edge's curve between its vertices, sampled."""
+    c = e.curve
+    lo, hi = c.knots[c.degree], c.knots[len(c.poles)]
+    m = 8 * n
+    pts = [bspline_point(c, lo + (hi - lo) * k / m) for k in range(m + 1)]
+    ia = min(range(len(pts)), key=lambda i: norm(sub(pts[i], e.start)))
+    ib = min(range(len(pts)), key=lambda i: norm(sub(pts[i], e.end)))
+    seg = pts[min(ia, ib):max(ia, ib) + 1]
+    if ia > ib:
+        seg.reverse()
+    step = max(1, len(seg) // n)
+    out = [e.start] + seg[step:-1:step] + [e.end]
     return out
 
 
@@ -296,6 +334,7 @@ class Cache:
     snapshots: list        # mirror inputs, reverse timeline order
     ref_faces: list        # trailing referenced faces
     finals: list           # final bodies (smbh)
+    seq: list = field(default_factory=list)   # [(kind, body)]: tool | flat | snap
 
 
 def _coplanar(b: sab.Body):
@@ -313,16 +352,26 @@ def _has_attrib(b: sab.Body, name):
     return any(a and a[0] == name for a in b.attribs)
 
 
-def load_cache(path: str) -> Cache | None:
+def load_cache(path: str, order: bytes = b"") -> Cache | None:
     z = zipfile.ZipFile(path)
     smb = [n for n in z.namelist() if n.endswith(".smb")]
     smbh = [n for n in z.namelist() if n.endswith(".smbh")]
     if not smb:
         return None
+    if order:
+        # the design's own blobs: the ones its records name first
+        key = lambda n: (order.find(n.rsplit("/", 1)[-1].encode("utf-16le"))  # noqa: E731
+                         % (len(order) + 1))
+        smb.sort(key=key)
+        smbh.sort(key=key)
     m = sab.load(z.read(smb[0]))
     tools, snaps, refs = [], [], []
     cur = None
+    seq = []
     for b in m.bodies():
+        if b.faces:
+            seq.append(("flat" if _coplanar(b) else
+                        "snap" if _has_attrib(b, "Timestamp_attrib_def") else "tool", b))
         if _coplanar(b):
             if cur is not None and cur.profile is None:
                 cur.profile = b
@@ -344,7 +393,7 @@ def load_cache(path: str) -> Cache | None:
         mh = sab.load(z.read(smbh[0]))
         hist = next((r.index for r in mh.records if "History" in r.type), len(mh.records))
         finals = [b for b in mh.bodies() if b.index < hist and b.faces]
-    return Cache(tools, snaps, refs, finals)
+    return Cache(tools, snaps, refs, finals, seq)
 
 
 @dataclass
@@ -364,6 +413,7 @@ def load(path: str) -> Design:
     cont = open_f3d(path)
     bulk = cont.design.bulk
     feats, sids, bodies = parse_features(bulk)
+    feats, sids = _root_design(bulk, feats, sids)
     params = [(p.name, p.expression) for p in
               _user_params(bulk)]
     from . import sketchdb
@@ -377,7 +427,7 @@ def load(path: str) -> Design:
     except Exception:  # noqa: BLE001
         pnames = {}
     _bind_feature_params(bulk, feats, sketches, pnames)
-    return Design(path, feats, sids, bodies, load_cache(path), params, sketches, pnames)
+    return Design(path, feats, sids, bodies, load_cache(path, bulk), params, sketches, pnames)
 
 
 def _bind_feature_params(bulk, feats, sketches, pnames):
@@ -407,3 +457,67 @@ def _user_params(bulk):
         def __init__(self, name, expression):
             self.name, self.expression = name, expression
     return [P(k, v["expression"]) for k, v in N.extract_user_parameters(bulk).items()]
+
+
+def _root_design(bulk, feats, sids):
+    """Keep the root design's features when the bulk also holds inserted or
+    derived designs. The root component's record lists its whole timeline;
+    it is the list that holds the first feature in the stream. Extrudes get
+    their decoded inputs (features.ExtrudeSpec); a timeline feature with no
+    ASM state was not computed: it is suppressed."""
+    from . import features as FX
+    ix = FX.Index(bulk)
+    for f in feats:
+        if f.offset >= 0:
+            f.rec = ix.record_at(f.offset)
+    placed = [f for f in feats if f.rec is not None]
+    best = None
+    if placed:
+        first = min(placed, key=lambda f: f.offset)
+        for _, ids in FX.component_lists(ix):
+            if first.rec in ids:
+                hit = sum(1 for f in placed if f.rec in ids)
+                if best is None or hit > best[0]:
+                    best = (hit, set(ids))
+        if best is not None and best[0] < len(placed):
+            keep = best[1]
+            feats = [f for f in feats if f.rec in keep or f.offset < 0]
+    # a sketch feature's record references its sketch entity
+    sset = set(sids)
+    for f in feats:
+        if f.kind == "sketch" and f.sketch is None and f.rec is not None:
+            f.sketch = next((x for x in ix.refs(f.rec) if x in sset), None)
+    placed_sk = {f.sketch for f in feats if f.kind == "sketch" and f.offset >= 0}
+    feats = [f for f in feats if not (f.offset < 0 and f.sketch in placed_sk)]
+    if best is not None and best[0] < len(placed):
+        used = placed_sk | {f.sketch for f in feats if f.kind != "sketch"}
+        feats = [f for f in feats if f.offset >= 0 or f.sketch in used]
+        sids = [s for s in sids if s in used]
+    for f in feats:
+        if f.kind == "extrude" and f.rec is not None:
+            try:
+                f.spec = FX.decode_extrude(ix, f.rec)
+            except Exception:  # noqa: BLE001
+                f.spec = None
+            if f.spec is not None and f.spec.sketch is not None and f.sketch is None:
+                f.sketch = f.spec.sketch
+        if f.kind not in ("sketch", "work_plane") and f.state is None and f.rec is not None:
+            f.suppressed = True
+    # Fusion stores no default body name: a new body is "Body<N>", N counting
+    # the bodies made so far (one per selected profile region set)
+    if any(f.spec is not None for f in feats):
+        n = 0
+        for f in sorted((f for f in feats if f.state is not None and not f.suppressed),
+                        key=lambda f: f.state):
+            if f.kind == "extrude" and f.spec is not None and f.spec.operation == "new":
+                n += 1
+                if not f.creates or not _plain_name(f.creates):
+                    f.creates = f"Body{n}"
+            elif f.creates and not _plain_name(f.creates):
+                f.creates = None
+    return feats, sids
+
+
+def _plain_name(s):
+    """A body name a person gave, not an appearance or material id."""
+    return not (GUID.match(s) or "_Post20" in s or s.startswith(("Prism", "Generic")))

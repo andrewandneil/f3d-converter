@@ -80,6 +80,10 @@ class SketchEmitter:
                     cid = r["created"]["curves"][0]
                     self._created_point(c.start, f"{cid}.start")
                     self._created_point(c.end, f"{cid}.end")
+                elif c.kind == "spline":
+                    cid = self._spline(c)
+                elif c.kind == "ellipse":
+                    cid = self._ellipse(c)
                 elif c.kind == "circle":
                     r = cmd.circle.center(center=self.ref(c.center), radius=round(c.radius, 9),
                                           construction=c.construction or None, connect=False)
@@ -131,6 +135,99 @@ class SketchEmitter:
                 cmd.constraint.fix(entities=proj, fixed=True)
             except Exception as e:  # noqa: BLE001
                 self.warn.append(f"fix projected: {str(e)[:160]}")
+
+    def check_drift(self, tol=1e-6):
+        """How far the solved sketch's points sit from Fusion's: the largest
+        miss; each point off by more than tol is a warning."""
+        try:
+            info = self.d.cmd.sketch.inspect(sketch=self.name)
+        except Exception:  # noqa: BLE001
+            return None
+        at = {p["id"]: p["at"] for p in info.get("points", [])}
+        for c in info.get("curves", []):
+            for k in ("start", "end", "center"):
+                if c.get(k) and c.get(k + "_at"):
+                    at.setdefault(c[k], c[k + "_at"])
+        worst, off = 0.0, []
+        for pid, ref in self.pt.items():
+            if ref == "origin" or ref not in at or pid not in self.sk.points:
+                continue
+            d = math.dist(at[ref], self.xy(self.sk.points[pid].xy))
+            worst = max(worst, d)
+            if d > tol:
+                off.append((d, pid, ref))
+        for d, pid, ref in sorted(off, reverse=True)[:5]:
+            self.warn.append(f"point {pid} ({ref}) solved {d:.6f} mm from Fusion's")
+        if len(off) > 5:
+            self.warn.append(f"{len(off) - 5} more points off Fusion's")
+        return worst
+
+    def _point_ref(self, pid):
+        """A SolidCraft point for Fusion point `pid`, made if needed."""
+        if pid in self.pt:
+            return self.pt[pid]
+        r = self.d.cmd.sketch.point(point=self.xy(self.sk.points[pid].xy), connect=False)
+        self.pt[pid] = r["created"]["points"][0]
+        return self.pt[pid]
+
+    def _spline(self, c):
+        """Fusion's B-spline exactly: its degree, knots, control points (and
+        weights); the ends are Fusion's end points."""
+        pts = [self.xy(p) for p in c.poles]
+        if c.start is not None:
+            pts[0] = self._point_ref(c.start)
+        if c.end is not None:
+            pts[-1] = self._point_ref(c.end)
+        kw = {"degree": c.degree, "knots": list(c.knots), "points": pts,
+              "construction": c.construction or None}
+        if c.weights:
+            kw["weights"] = list(c.weights)
+        r = self.d.cmd.sketch.spline.control_knots(**kw)
+        return r["created"]["curves"][0]
+
+    def _ellipse(self, c):
+        """A full ellipse, or an elliptical arc as the exact rational
+        quadratic B-spline through Fusion's end points."""
+        cmd = self.d.cmd.sketch
+        U, V = c.xdir, c.minor_dir
+        a, b = c.radius, c.minor
+
+        def E(t, k=1.0):
+            return (c.c[0] + k * a * math.cos(t) * U[0] + k * b * math.sin(t) * V[0],
+                    c.c[1] + k * a * math.cos(t) * U[1] + k * b * math.sin(t) * V[1])
+        cp = self.sk.points.get(c.center)
+        if cp is not None and c.center not in self.pt and cp.projected:
+            self._project_point(cp)
+        if c.start is None:
+            r = cmd.ellipse(center=self.xy(c.c), major=self.xy(E(0.0)),
+                            minor_radius=round(b, 9), axes=False,
+                            construction=c.construction or None)
+            cid = r["created"]["curves"][0]
+            if c.center in self.pt:
+                cmd.constraint.coincident(a=self.pt[c.center], b=f"{cid}.center")
+            else:
+                self._created_point(c.center, f"{cid}.center")
+            return cid
+        n = max(1, math.ceil(abs(c.sweep) / (math.pi / 2) - 1e-9))
+        dt = c.sweep / n
+        w = math.cos(dt / 2)
+        pts, wts = [], []
+        for k in range(n):
+            t0, tm = c.a0 + k * dt, c.a0 + (k + 0.5) * dt
+            pts += [self.xy(E(t0)), None]
+            # the tangents' crossing: the mid point pushed out by 1/cos
+            q = E(tm, 1.0)
+            q = (c.c[0] + (q[0] - c.c[0]) / w, c.c[1] + (q[1] - c.c[1]) / w)
+            pts[-1] = self.xy(q)
+            wts += [1.0, w]
+        pts.append(None)
+        wts.append(1.0)
+        pts[0] = self._point_ref(c.start)
+        pts[-1] = self._point_ref(c.end)
+        knots = [0.0] * 3 + [float(i) for i in range(1, n) for _ in (0, 1)] + [float(n)] * 3
+        r = cmd.spline.control_knots(degree=2, knots=knots, points=pts, weights=wts,
+                                     construction=c.construction or None)
+        return r["created"]["curves"][0]
 
     # -- projected geometry ----------------------------------------------------
     def _project(self, ref):
@@ -327,10 +424,23 @@ class SketchEmitter:
         if len(pts) != 1 or (r.get("created") or {}).get("curves"):
             self._undo_projection(r)
             return False
+        at = self._point_at(pts[0])
+        if at is None or math.dist(at, self.xy(p.xy)) > 1e-6:
+            # the nearest model vertex is not Fusion's point (a projected
+            # circle or ellipse centre has none)
+            self._undo_projection(r)
+            return False
         self.pt[p.id] = pts[0]
         self.fixed.add(pts[0])
         self.linked += 1
         return True
+
+    def _point_at(self, ref):
+        try:
+            info = self.d.cmd.sketch.inspect(sketch=self.name)
+        except Exception:  # noqa: BLE001
+            return None
+        return next((q["at"] for q in info.get("points", []) if q["id"] == ref), None)
 
     # -- constraints -----------------------------------------------------------
     def _op(self, i):
@@ -466,7 +576,9 @@ class SketchEmitter:
             s = self.d.cmd.sketch.solve()
         except Exception as e:  # noqa: BLE001
             s = {"status": f"error {e}"}
+        self.drift = self.check_drift()
         return {"name": self.name, "curves": len(self.cv), "points": len(self.pt),
+                "drift": self.drift,
                 "projected_linked": self.linked,
                 "faces_linked": getattr(self, "faces_linked", 0),
                 "constraints": nc, "dimensions": nd, "dof": s.get("dof"),

@@ -264,10 +264,70 @@ class Model:
                 c = Curve("circle" if abs(ratio - 1) < 1e-12 else "ellipse",
                           self._s(self.f(r, 0)), tuple(self.f(r, 1)),
                           self._s(self.f(r, 2)), ratio)
+            elif r.type == "intcurve-curve":
+                c = self._intcurve(r)
             else:
                 c = Curve(r.type)
             self._curves[r.index] = c
         return self._curves[r.index]
+
+    def _subtypes(self):
+        """Every '{ ... }' sub-type block in file order: (tokens, start). A
+        later '{ ref n }' stands for the n-th of them."""
+        if not hasattr(self, "_subs"):
+            self._subs = []
+            for r in self.records:
+                for i, x in enumerate(r.tokens):
+                    if x == "{" and not (i + 1 < len(r.tokens)
+                                         and isinstance(r.tokens[i + 1], tuple)
+                                         and r.tokens[i + 1][1] == "ref"):
+                        self._subs.append((r.tokens, i))
+        return self._subs
+
+    def _intcurve(self, r):
+        """An exact B-spline (nubs / nurbs): degree, closure, distinct knots
+        with multiplicities (an end knot's is the degree: the clamped vector
+        repeats it once more), control points (x, y, z[, w], cm)."""
+        t, i0 = r.tokens, r.tokens.index("{") if "{" in r.tokens else 0
+        for _ in range(8):
+            if (i0 + 2 < len(t) and isinstance(t[i0 + 1], tuple)
+                    and t[i0 + 1][1] == "ref"):
+                subs = self._subtypes()
+                n = int(t[i0 + 2])
+                if not 0 <= n < len(subs):
+                    break
+                t, i0 = subs[n]
+            else:
+                break
+        k = next((i for i in range(i0, len(t)) if isinstance(t[i], tuple) and len(t[i]) == 2
+                  and t[i][1] in ("nubs", "nurbs")), None)
+        c = Curve(r.type)
+        if k is None:
+            return c
+        try:
+            rational = t[k][1] == "nurbs"
+            deg, nk = int(t[k + 1]), int(t[k + 3])
+            q = k + 4
+            knots = []
+            for j in range(nk):
+                knots += [float(t[q])] * int(t[q + 1])
+                q += 2
+            knots = [knots[0]] + knots + [knots[-1]]
+            npole = len(knots) - deg - 1
+            w = 4 if rational else 3
+            poles, weights = [], []
+            for j in range(npole):
+                v = [float(x) for x in t[q:q + w]]
+                poles.append(self._s(v[:3]))
+                if rational:
+                    weights.append(v[3])
+                q += w
+        except (TypeError, ValueError, IndexError):
+            return c
+        c.kind = "spline"
+        c.degree, c.knots, c.poles = deg, knots, poles
+        c.weights = weights or None
+        return c
 
     def surface(self, ref):
         r = self.rec(ref)
@@ -281,6 +341,10 @@ class Model:
                 dbl = [t for t in r.tokens[3:] if type(t) is float]
                 s = Surface("cone", self._s(self.f(r, 0)), tuple(self.f(r, 1)),
                             self._s(self.f(r, 2)), dbl[0], dbl[1], dbl[2])
+            elif r.type == "torus-surface":
+                s = Surface("torus", self._s(self.f(r, 0)), tuple(self.f(r, 1)))
+                s.major_r = float(self.f(r, 2)) * self.scale
+                s.minor_r = float(self.f(r, 3)) * self.scale
             else:
                 s = Surface(r.type)
             self._surfs[r.index] = s

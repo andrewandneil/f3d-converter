@@ -260,27 +260,87 @@ def parse_curve(eid, r, cls_kind, T=None):
 
 
 def _ellipse(eid, r, T, ds):
-    """centre(3), major dir(3), minor dir(3), major r, minor r, 0, start, sweep
-    (cm, rad), then refs centre, end, start like an arc."""
-    st, sw = _d(r, T + 96), _d(r, T + 104)
+    """centre(3), major dir(3), minor dir(3), major r, minor r, start, end
+    (cm, rad from the major axis); then refs centre, end, start like an arc
+    (only a centre on a full ellipse)."""
+    st, en = _d(r, T + 88), _d(r, T + 96)
     refs = []
-    q = T + 112
+    q = T + 104
     while q < len(r) - 9 and len(refs) < 3:
         if r[q] == 1:
             refs.append(_u64(r, q + 1))
             q += 9
         else:
             q += 1
-            if q > T + 150:
+            if q > T + 140:
                 break
-    full = abs(sw - 2 * math.pi) < 1e-9
-    c = Curve(eid, "ellipse", False, False, center=refs[0] if refs else None,
+    sw = en - st
+    full = abs(sw - 2 * math.pi) < 1e-9 or abs(sw) < 1e-12
+    k = r.find(b"\x01\x00\x00\x00\x00\x01", q)
+    flag = _u32(r, k - 4) if k > 0 else 0
+    c = Curve(eid, "ellipse", flag == 1, False, center=refs[0] if refs else None,
               radius=ds[9] * 10, c=(ds[0] * 10, ds[1] * 10), xdir=(ds[3], ds[4]),
-              a0=st, sweep=sw, nz=1.0)
+              a0=st, sweep=2 * math.pi if full else sw, nz=1.0)
     c.minor = ds[10] * 10
     c.minor_dir = (ds[6], ds[7])
     if not full and len(refs) >= 3:
         c.start, c.end = refs[2], refs[1]
+    return c
+
+
+SPLINE_TOL = bytes.fromhex("95d626e80b2e113e")      # 1e-9, after the degree
+
+
+def parse_spline(eid, r):
+    try:
+        return _parse_spline(eid, r)
+    except (struct.error, IndexError):
+        return None
+
+
+def _parse_spline(eid, r):
+    """A B-spline data record: [u32 degree][f64 1e-9], then three arrays,
+    each [u32 n][u32 n][u32 8] + data: knots (n doubles), weights (n
+    doubles, n = 0 when not rational), control points (n x (x, y, z), cm).
+    The point refs (start, end) lead the payload."""
+    i = r.find(SPLINE_TOL)
+    if i < 4:
+        return None
+    deg = _u32(r, i - 4)
+    q = i + 8
+
+    def arr(width):
+        nonlocal q
+        n, n2, _ = struct.unpack_from("<III", r, q)
+        if n != n2 or n > 10000:
+            raise IndexError
+        q += 12
+        out = [struct.unpack_from("<" + "d" * width, r, q + 8 * width * k) for k in range(n)]
+        q += 8 * width * n
+        return out
+    knots = [k[0] for k in arr(1)]
+    weights = [w[0] for w in arr(1)] or None
+    poles = arr(3)
+    if not (1 <= deg <= 9) or len(poles) != len(knots) - deg - 1 or len(poles) < 2:
+        return None
+    if weights is not None and (len(weights) != len(poles) or all(abs(w - 1) < 1e-12 for w in weights)):
+        weights = None if weights is None or len(weights) != len(poles) or \
+            all(abs(w - 1) < 1e-12 for w in weights) else weights
+    pts = [(p[0] * 10, p[1] * 10) for p in poles]
+    k = r.find(b"\x01\x00\x00\x00\x00\x01", q)
+    flag = _u32(r, k - 4) if k > 0 else 0
+    refs = []
+    p = 19
+    while p < 80 and len(refs) < 4:
+        if r[p] == 1 and r[p + 9] == 0:
+            refs.append(_u64(r, p + 1))
+            p += 9
+        else:
+            p += 1
+    c = Curve(eid, "spline", flag == 1, False)
+    c.degree, c.knots, c.poles, c.weights = deg, knots, pts, weights
+    c._refs = refs
+    c.p0, c.p1 = pts[0], pts[-1]
     return c
 
 
@@ -422,17 +482,41 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
                 continue
             r, T = data_record(R, i, b"crv_secondary_id", 96)
             if r is None:
-                sk.unknown.append(i)
+                sp = None
+                for _, v, e in (R.by_id.get(i) or [])[1:]:
+                    sp = parse_spline(i, R.b[v:e])
+                    if sp:
+                        break
+                if sp:
+                    sp.pid = _attr_u64(whole, b"crv_primary_id")[0]
+                    sk.curves[i] = sp
+                else:
+                    sk.unknown.append(i)
                 continue
             k = curve_kind(r, T)
             if k is None:
-                sk.unknown.append(i)
+                sp = parse_spline(i, r)
+                if sp:
+                    sp.pid = _attr_u64(whole, b"crv_primary_id")[0]
+                    sk.curves[i] = sp
+                else:
+                    sk.unknown.append(i)
                 continue
             cv = parse_curve(i, r, k, T)
             if cv:
+                cv.pid = _attr_u64(whole, b"crv_primary_id")[0]
                 sk.curves[i] = cv
         # resolve line endpoints by position
         for cv in sk.curves.values():
+            if cv.kind == "spline":
+                for x in getattr(cv, "_refs", []):
+                    if x not in sk.points:
+                        continue
+                    q = sk.points[x].xy
+                    if math.dist(q, cv.p0) < 1e-6 and cv.start is None:
+                        cv.start = x
+                    elif math.dist(q, cv.p1) < 1e-6 and cv.end is None:
+                        cv.end = x
             if cv.kind == "line":
                 refs = [x for x in getattr(cv, "_refs", []) if x in sk.points]
                 for x in refs:

@@ -234,7 +234,7 @@ def _crossings(a, b):
     return [(bx - h * uy, by + h * ux), (bx + h * uy, by - h * ux)]
 
 
-def _profile_poly(ids, curves, n=16, area=None):
+def _profile_poly(ids, curves, n=64, area=None):
     """A SolidCraft profile loop (curve ids, in loop order) as a 2D polygon.
     A profile may use only part of a curve, so each curve is cut between its
     junctions with its neighbours in the loop; for a piece of a full circle
@@ -293,6 +293,29 @@ def _profile_poly(ids, curves, n=16, area=None):
     return best[1] if best else None
 
 
+def _circle3(a, b, c):
+    """(centre, unit normal, radius) of the circle through three points."""
+    ab, ac = sub(b, a), sub(c, a)
+    n = cross(ab, ac)
+    nn = dot(n, n)
+    if nn < 1e-18:
+        return None
+    t = add(mul(cross(n, ab), dot(ac, ac)), mul(cross(ac, n), dot(ab, ab)))
+    ctr = add(a, mul(t, 1 / (2 * nn)))
+    return ctr, unit(n), norm(sub(a, ctr))
+
+
+def _plane_axes(n):
+    """Two unit axes spanning the plane with normal n."""
+    a = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
+    x = unit(cross(a, n))
+    return x, cross(n, x)
+
+
+class _Face2(list):
+    """One planar face's loops in 2D (a profile can be several faces)."""
+
+
 def _body_polys(body, to2, n=24):
     out = []
     for f in body.faces:
@@ -316,6 +339,7 @@ class Replay:
         self.sketch_regions = {}    # sketch id -> [(seed_world, polys_world_region)]
         self.work_planes = {}       # feature eid -> plane name
         self.mirror_plane = {}      # mirror eid -> (n, d)
+        self.final_tori = []
         self.final_planes, self.final_cyls = self._final_geometry()
         self.param_renames = []     # (solidcraft param, Fusion name)
         self.fusion_sketches = set()  # sketch ids drawn from Fusion's entities
@@ -345,6 +369,8 @@ class Replay:
                     k = s.sin_half / s.cos_half if s.cos_half else 0.0
                     cyls.append((s.point, ax, s.radius, t0, t1,
                                  s.radius + k * t0, s.radius + k * t1))
+                elif s.kind == "torus":
+                    self.final_tori.append((s.point, unit(s.normal), s.major_r, s.minor_r))
         return planes, cyls
 
     # -- model queries ---------------------------------------------------------
@@ -381,7 +407,7 @@ class Replay:
 
     # -- planning --------------------------------------------------------------
     def order(self):
-        feats = self.D.features
+        feats = [f for f in self.D.features if not f.suppressed]
         stated = sorted((f for f in feats if f.state is not None), key=lambda f: f.state)
         out = list(stated)
         for f in sorted((f for f in feats if f.state is None), key=lambda f: f.eid or 0):
@@ -402,8 +428,45 @@ class Replay:
             out.insert(pos, f)
         return out
 
+    def _bind_seq(self):
+        """Newer caches hold one tool body per selected profile: an extrude
+        takes as many tool bodies as it has profiles (one for a face
+        extrude), then its profile face and any region/reference faces."""
+        ex = sorted((f for f in self.D.features if f.kind == "extrude"
+                     and f.state is not None and not f.suppressed),
+                    key=lambda f: -f.state)
+        seq = self.cache.seq
+        i = 0
+        self.tool_of, self.tool_bodies = {}, {}
+        for f in ex:
+            n = max(1, len(f.spec.profiles)) if f.spec else 1
+            while i < len(seq) and seq[i][0] != "tool":
+                i += 1
+            tools = []
+            while i < len(seq) and seq[i][0] == "tool" and len(tools) < n:
+                tools.append(seq[i][1])
+                i += 1
+            prof = None
+            if not f.spec or f.spec.profiles:
+                if i < len(seq) and seq[i][0] == "flat":
+                    prof = seq[i][1]
+                    i += 1
+                while i < len(seq) and seq[i][0] == "flat":
+                    i += 1
+            if tools:
+                self.tool_of[f.eid] = F.ToolEntry(tools[0], prof, None)
+                self.tool_bodies[f.eid] = tools
+        self.snap_of = {}
+
     def bind_cache(self):
         """Pair extrudes and mirrors (timeline order) with their cache entries."""
+        if any(f.spec is not None for f in self.D.features) and \
+                not self.cache.snapshots and len(self.cache.tools) != sum(
+                    1 for f in self.D.features if f.kind == "extrude" and f.state is not None):
+            self._bind_seq()
+            self.seq_bound = True
+            return
+        self.tool_bodies = {}
         ex = sorted((f for f in self.D.features if f.kind == "extrude" and f.state is not None),
                     key=lambda f: -f.state)
         mi = sorted((f for f in self.D.features if f.kind == "mirror" and f.state is not None),
@@ -462,6 +525,26 @@ class Replay:
                     return fr
         return None
 
+    def _free_name(self, name):
+        """Fusion's name for a feature, taken back from a feature SolidCraft
+        named on its own (a sketch a command made)."""
+        try:
+            self.d.cmd.timeline.inspect(feature=name)
+        except Exception:  # noqa: BLE001
+            return
+        k = 1
+        while True:
+            alt = f"{name}_auto{'' if k == 1 else k}"
+            try:
+                self.d.cmd.timeline.inspect(feature=alt)
+                k += 1
+            except Exception:  # noqa: BLE001
+                break
+        try:
+            self.d.cmd.timeline.rename(feature=name, name=alt)
+        except Exception:  # noqa: BLE001
+            pass
+
     def sketch(self, f):
         sid = f.sketch
         fsk = (self.D.sketches or {}).get(sid)
@@ -478,6 +561,7 @@ class Replay:
             return
         n, dd = self.sketch_plane[sid]
         name = f.name
+        self._free_name(name)
         pt, body, idx = self.coplanar_face(n, dd, same_normal=True, with_index=True)
         named = {((0, 0, 1), (1, 0, 0), (0, 1, 0)): "XY", ((0, 1, 0), (1, 0, 0), (0, 0, -1)): "XZ",
                  ((1, 0, 0), (0, 1, 0), (0, 0, 1)): "YZ"}
@@ -602,7 +686,12 @@ class Replay:
         except Exception:  # noqa: BLE001
             return None
         curves = {c["id"]: c for c in ins.get("curves", [])}
-        want = _polys_area(prof2)
+        # prof2: a body's faces (each its own loops), or one loop set
+        faces = prof2 if prof2 and isinstance(prof2[0], _Face2) else [prof2]
+        want = sum(_polys_area(fc) for fc in faces)
+
+        def inside(p):
+            return any(_pip(p, fc) for fc in faces)
         picked, total = [], 0.0
         shapes = []                          # (profile, polygons or None)
         for pr in ins.get("profiles", []):
@@ -617,26 +706,49 @@ class Replay:
                 if hp:
                     polys.append(hp)
             shapes.append((pr, polys))
+        cands = []
+        valid = [(pr, polys) for pr, polys in shapes if polys and abs(
+            _polys_area(polys) - pr.get("area_mm2", 0.0)) <= max(5e-3 * pr.get("area_mm2", 0.0), 1e-4)]
         for pr, polys in shapes:
             c = pr.get("centroid_sketch")
-            if polys:
+            area = pr.get("area_mm2", 0.0)
+            ip = None
+            good = any(pr is q for q, _ in valid)
+            if good:
                 ip = tuple(c) if c and _pip(c, polys) else _interior_point(polys)
-            else:
-                # its centroid, if no other (understood) profile holds it
-                ip = tuple(c) if c else None
-                if ip is not None and any(q and q is not polys and _pip(ip, q)
-                                          for _, q in shapes):
-                    return None
-            if ip is None or not _pip(ip, prof2):
-                continue
-            picked.append(list(ip))
-            total += pr.get("area_mm2", 0.0)
-        if picked and abs(total - want) <= max(2e-3 * want, 1e-4):
-            return picked
-        return None
+            if (ip is None or not inside(ip)) and c is not None:
+                # a centroid stands in, unless it is plainly another profile's
+                if any(q is not pr and _pip(tuple(c), qp) for q, qp in valid):
+                    continue
+                ip = tuple(c)
+            if ip is not None and inside(ip):
+                cands.append((list(ip), area))
+        # the profiles whose areas add up to Fusion's: the largest are kept,
+        # the rest searched (a bent region's centroid can sit in another)
+        tol = max(2e-3 * want, 2e-3)
+        cands = [c for c in cands if c[1] <= want + tol]
+        cands.sort(key=lambda x: -x[1])
+        k = min(len(cands), 16)
+        fixed, free = cands[:len(cands) - k], cands[len(cands) - k:]
+        base = sum(a for _, a in fixed)
+        best = None
+        for mask in range(1 << k):
+            tot = base + sum(free[i][1] for i in range(k) if mask >> i & 1)
+            err = abs(tot - want)
+            if err <= tol and (best is None or err < best[0] - 1e-9):
+                best = (err, mask)
+        if best is None:
+            return None
+        picked = [p for p, _ in fixed] + [free[i][0] for i in range(k) if best[1] >> i & 1]
+        return picked or None
 
     # -- extrude ---------------------------------------------------------------
     def extrude(self, f):
+        if f.spec is not None and getattr(self, "seq_bound", False):
+            why = []
+            if self._extrude_spec(f, why):
+                return
+            self.rep["warnings"].append(f"{f.name}: decoded extrude not used ({'; '.join(why) or '?'})")
         t = self.tool_of.get(f.eid)
         sid = f.sketch
         if t is None or sid not in self.sketch_frame:
@@ -710,6 +822,404 @@ class Replay:
                 kw["distance"] = f"{span:.6g} mm"
         self.d.cmd.solid.extrude(**kw)
         self.rep["features"].append(f.name)
+
+    def _spec_profiles(self, f, sid):
+        """Fusion's selected regions as SolidCraft curve loops, or None when
+        a curve they name is gone from the sketch (edited since)."""
+        em = self.emitters.get(sid)
+        fsk = (self.D.sketches or {}).get(sid)
+        if em is None or fsk is None:
+            return None
+        by_pid = {getattr(c, "pid", None): c for c in fsk.curves.values()}
+        out = []
+        for top in f.spec.profiles:
+            for rg in (top.regions or [top]):
+                loops = []
+                for lp in rg.loops:
+                    ids = []
+                    for lc in lp.curves:
+                        c = by_pid.get(lc.pid)
+                        cid = em.cv.get(c.id) if c is not None else None
+                        if cid is None:
+                            return None
+                        if cid not in ids:
+                            ids.append(cid)
+                    loops.append({"curves": ids, "outer": lp.outer})
+                out.append({"loops": loops})
+        return out
+
+    def _extrude_spec(self, f, why=None):
+        """Drive an extrude from its decoded record: profiles, operation,
+        extent, direction and start. Returns False to fall back."""
+        sp = f.spec
+        sid = self._spec_sketch(f)
+        tools = self.tool_bodies.get(f.eid, [])
+        expr = f.params.get("AlongDistance")
+        val = _num(expr) if expr else None
+        why = why if why is not None else []
+        if not sp.profiles:
+            ok = self._extrude_face(f, tools, expr)
+            if not ok:
+                why.append("face extrude: no start face found")
+            return ok
+        if sid not in self.sketch_frame:
+            why.append(f"sketch {sid} not built")
+            return False
+        fr = self.sketch_frame[sid]
+        profs = self._spec_profiles(f, sid)
+        if profs is None:
+            seeds = self._cached_seeds(f, sid, fr)
+            if not seeds:
+                why.append("profile curves missing, cached profile not matched")
+                return False
+            profs = [{"point": p} for p in seeds]
+            self.rep["warnings"].append(f"{f.name}: profile names edited curves; "
+                                        "picked by Fusion's cached profile")
+        if profs and "loops" in profs[0]:
+            seeds = self._check_loops(f, sid, fr, profs)
+            if seeds:
+                profs = [{"point": p} for p in seeds]
+        sv = self._tool_side(f, sid, tools)
+        if sv is None:
+            sv = 1 if dot(sp.direction, fr.n) >= 0 else -1
+            sv *= 1 if (val or 0) >= 0 else -1
+        kw = {"sketch": self.sketch_name[sid], "profiles": profs, "name": f.name}
+        if sp.extent == "distance":
+            if val is None:
+                why.append("no distance")
+                return False
+            if sp.symmetric:
+                kw["direction"] = "symmetric"
+                tot = self._tool_span(tools, sp.direction)
+                kw["convention"] = ("legacy_per_side" if tot is not None
+                                    and abs(tot - 2 * abs(val)) < 1e-3 else "total_distance")
+            else:
+                kw["direction"] = "positive" if sv > 0 else "negative"
+            kw["distance"] = _mag(expr)
+        elif sp.extent == "through_all":
+            kw["direction"] = "positive" if sv > 0 else "negative"
+            kw["through_all"] = True
+        else:
+            kw["direction"] = "positive" if sv > 0 else "negative"
+            # to an object: the face Fusion's cached tool ends on
+            far = self._tool_far(f, sid, tools, sv)
+            if far is not None:
+                kw["to"] = list(far[0])
+            else:
+                kw["to_next"] = True
+            off = f.params.get("Side1Offset")
+            if off and abs(_num(off)) > 1e-12:
+                kw["to_offset"] = off
+        if sp.start == "offset" and f.params.get("ProfileOffset"):
+            off = f.params["ProfileOffset"]
+            sk = (self.D.sketches or {}).get(sid)
+            if sk is not None and dot(SD.normal(sk), fr.n) < 0:
+                off = f"-({off})"
+            kw["start_offset"] = off
+        elif sp.start == "entity":
+            why.append("starts from an entity")
+            return False
+        if sp.operation == "new":
+            kw["operation"] = "new"
+            if f.creates:
+                kw["body_name"] = f.creates
+        else:
+            kw["operation"] = sp.operation
+        try:
+            try:
+                self.d.cmd.solid.extrude(**kw)
+            except Exception:  # noqa: BLE001
+                if "to" not in kw:
+                    raise
+                # no model face there: Fusion's object was a face it made
+                # itself, so give the length the tool shows
+                far = self._tool_far(f, sid, tools, sv)
+                kw.pop("to")
+                kw["distance"] = f"{far[1]:.9g} mm"
+                self.d.cmd.solid.extrude(**kw)
+                self.rep["warnings"].append(f"{f.name}: to-object face not found; "
+                                            "extruded the cached tool's length")
+        except Exception as e:  # noqa: BLE001
+            if "point" in str(profs[0]) or "profile" not in str(e):
+                raise
+            # Fusion's stored regions no longer cut this sketch the way it
+            # draws now, or name more than one profile: pick by Fusion's
+            # cached profile face instead
+            idx = self._region_indices(f, sid, fr, profs) if "are bounded" in str(e) else None
+            seeds = None if idx else self._cached_seeds(f, sid, fr)
+            if not seeds and not idx:
+                raise
+            kw["profiles"] = idx or [{"point": p} for p in seeds]
+            self.d.cmd.solid.extrude(**kw)
+            self.rep["warnings"].append(f"{f.name}: regions picked by Fusion's cached profile "
+                                        f"({str(e)[:90]})")
+        self.rep["features"].append(f.name)
+        return True
+
+    def _spec_sketch(self, f):
+        """The sketch an extrude's profile lies in: of the decoded ids, the
+        one whose plane holds Fusion's cached profile face (any sketch's
+        plane that does, if neither)."""
+        sks = self.D.sketches or {}
+        cands = [i for i in (f.spec.sketch, f.sketch) if i in sks]
+        t = self.tool_of.get(f.eid)
+        fc = None
+        if t is not None and t.profile is not None:
+            fc = next((x for x in t.profile.faces
+                       if x.surface is not None and x.surface.kind == "plane"), None)
+        if fc is None:
+            return cands[0] if cands else f.sketch
+        n = unit(fc.surface.normal)
+        h = dot(n, fc.loops[0][0][0].start)
+
+        def holds(i):
+            sk = sks[i]
+            sn = SD.normal(sk)
+            return (abs(abs(dot(sn, n)) - 1) < 1e-6
+                    and abs(dot(sn, n) * dot(sn, SD.to_world(sk, (0.0, 0.0))) - h) < 1e-3)
+        for i in cands:
+            if holds(i):
+                return i
+        other = [i for i in sks if holds(i) and i in self.sketch_frame]
+        if other:
+            self.rep["warnings"].append(f"{f.name}: profile lies in sketch {other[0]}, "
+                                        f"not the decoded {cands}")
+            return other[0]
+        return cands[0] if cands else f.sketch
+
+    def _region_indices(self, f, sid, fr, profs):
+        """Where a stored region's curves bound several SolidCraft profiles:
+        one of them per region, the set whose areas add up to Fusion's
+        cached profile, as profile indices."""
+        t = self.tool_of.get(f.eid)
+        if t is None or t.profile is None:
+            return None
+        want = sum(_polys_area(_face_loops_2d(fc, fr.to2, 128)) for fc in t.profile.faces)
+        try:
+            ins = self.d.cmd.sketch.inspect(sketch=self.sketch_name[sid])
+        except Exception:  # noqa: BLE001
+            return None
+        by_set = {}
+        for pr in ins.get("profiles", []):
+            ids = set(pr.get("curves", []))
+            for h in pr.get("holes") or []:
+                ids |= set(h if isinstance(h, list) else h.get("curves", []))
+            by_set.setdefault(frozenset(ids), []).append((pr["index"], pr.get("area_mm2", 0.0)))
+        choices = []
+        for pf in profs:
+            c = by_set.get(frozenset(x for lp in pf["loops"] for x in lp["curves"]))
+            if not c:
+                return None
+            choices.append(c)
+        best = None
+
+        def walk(i, used, tot):
+            nonlocal best
+            if i == len(choices):
+                err = abs(tot - want)
+                if best is None or err < best[0]:
+                    best = (err, list(used))
+                return
+            for k, a in choices[i]:
+                if k not in used:
+                    used.append(k)
+                    walk(i + 1, used, tot + a)
+                    used.pop()
+        n = 1
+        for c in choices:
+            n *= len(c)
+        if n > 20000:
+            return None
+        walk(0, [], 0.0)
+        if best is None or best[0] > max(2e-3 * want, 2e-3):
+            return None
+        return best[1]
+
+    def _check_loops(self, f, sid, fr, profs):
+        """Fusion's stored regions can be older than its sketch. If the
+        profiles they name here do not add up to the area of Fusion's
+        cached profile face, the seeds that do are returned instead."""
+        t = self.tool_of.get(f.eid)
+        if t is None or t.profile is None:
+            return None
+        want = sum(_polys_area(_face_loops_2d(fc, fr.to2, 128)) for fc in t.profile.faces)
+        try:
+            ins = self.d.cmd.sketch.inspect(sketch=self.sketch_name[sid])
+        except Exception:  # noqa: BLE001
+            return None
+        by_set = {}
+        for pr in ins.get("profiles", []):
+            ids = set(pr.get("curves", []))
+            for h in pr.get("holes") or []:
+                ids |= set(h if isinstance(h, list) else h.get("curves", []))
+            by_set.setdefault(frozenset(ids), []).append(pr.get("area_mm2", 0.0))
+        got = 0.0
+        for pf in profs:
+            ids = frozenset(c for lp in pf["loops"] for c in lp["curves"])
+            areas = by_set.get(ids)
+            if not areas or len(areas) > 1:
+                return None               # SolidCraft will say what is wrong
+            got += areas[0]
+        if abs(got - want) <= max(2e-3 * want, 2e-3):
+            return None
+        seeds = self._cached_seeds(f, sid, fr)
+        if seeds:
+            self.rep["warnings"].append(
+                f"{f.name}: Fusion's stored regions add up to {got:.3f} mm2, its "
+                f"profile is {want:.3f} mm2; picked by the cached profile")
+        return seeds
+
+    def _cached_seeds(self, f, sid, fr):
+        t = self.tool_of.get(f.eid)
+        if t is None or t.profile is None:
+            return None
+        faces = [_Face2(_face_loops_2d(fc, fr.to2, 128)) for fc in t.profile.faces]
+        return self._profile_seeds(self.sketch_name[sid], faces)
+
+    def _tool_far(self, f, sid, tools, sv):
+        """(point on the far face, length) of Fusion's cached tool: the
+        centre of its planar face furthest along the extrude."""
+        if not tools or sid not in self.sketch_frame:
+            return None
+        fr = self.sketch_frame[sid]
+        n = mul(fr.n, sv)
+        best = None
+        for t in tools:
+            for fc in t.faces:
+                if fc.surface is None or fc.surface.kind != "plane":
+                    continue
+                if abs(abs(dot(unit(fc.surface.normal), n)) - 1) > 1e-6:
+                    continue
+                pts = [p for lp in fc.loops for e, _ in lp for p in (e.start, e.end)]
+                if not pts:
+                    continue
+                h = dot(n, pts[0])
+                if best is None or h > best[0] + TOL:
+                    c = tuple(sum(p[k] for p in pts) / len(pts) for k in range(3))
+                    best = (h, c, fc)
+        if best is None:
+            return None
+        h0 = min(dot(n, p) for t in tools for p in F.body_points(t))
+        fc = best[2]
+        polys = _face_loops_2d(fc, Frame(best[1], fr.x, fr.y).to2, 32)
+        ip = _interior_point(polys)
+        pt = Frame(best[1], fr.x, fr.y).to3(ip) if ip else best[1]
+        return pt, best[0] - h0
+
+    def _tool_side(self, f, sid, tools):
+        """+1 / -1: the side of the start plane (the sketch plane moved by
+        its offset) Fusion's cached tool lies on, along SolidCraft's sketch
+        normal; None if it straddles the plane or there is no tool."""
+        if not tools or sid not in self.sketch_frame:
+            return None
+        fr = self.sketch_frame[sid]
+        d0 = dot(fr.n, fr.o)
+        off = f.params.get("ProfileOffset") if f.spec.start == "offset" else None
+        sk = (self.D.sketches or {}).get(sid)
+        if off and sk is not None:
+            # Fusion's offset runs along its own sketch normal
+            d0 += _num(off) * (1 if dot(SD.normal(sk), fr.n) >= 0 else -1)
+        s = [dot(fr.n, p) - d0 for t in tools for p in F.body_points(t)]
+        lo, hi = min(s), max(s)
+        if lo > -TOL and hi > TOL:
+            return 1
+        if hi < TOL and lo < -TOL:
+            return -1
+        return None
+
+    def _tool_span(self, tools, v):
+        if not tools:
+            return None
+        s = [dot(v, p) for t in tools for p in F.body_points(t)]
+        return max(s) - min(s)
+
+    def _extrude_face(self, f, tools, expr):
+        """An extrude of a model face (no sketch profile). Fusion's cached
+        tool starts on that face: of its two caps across the extrude, the
+        one lying on the model. If neither does here, the face is drawn in a
+        sketch of its own and that is extruded, so the feature stays."""
+        if not tools or not expr:
+            return False
+        v = unit(f.spec.direction)
+        picks, fallback = [], []
+        for t in tools:
+            caps = []
+            for fc in t.faces:
+                if fc.surface is None or fc.surface.kind != "plane":
+                    continue
+                nn = unit(fc.surface.normal)
+                if abs(abs(dot(nn, v)) - 1) > 1e-6:
+                    continue
+                o = fc.loops[0][0][0].start
+                fr = Frame(o, *_plane_axes(nn))
+                ip = _interior_point(_face_loops_2d(fc, fr.to2, 32))
+                if ip is None:
+                    continue
+                caps.append((fc, fr, fr.to3(ip), dot(v, o)))
+            if len(caps) < 2:
+                return False
+            caps.sort(key=lambda c: c[3])
+            on = [c for c in caps if self._on_model(c[2])]
+            if len(on) == 1:
+                picks.append(list(on[0][2]))
+            else:
+                # the cap the tool grows away from: Fusion's v points along it
+                fallback.append((caps[0], caps[-1][3] - caps[0][3]))
+        if fallback and not picks:
+            return self._extrude_face_sketch(f, fallback, expr)
+        if not picks:
+            return False
+        kw = {"faces": picks, "distance": _mag(expr), "name": f.name,
+              "operation": f.spec.operation}
+        self.d.cmd.solid.extrude(**kw)
+        self.rep["features"].append(f.name)
+        return True
+
+    def _on_model(self, p):
+        for b in self.bodies():
+            try:
+                r = self.d.cmd.inspect.classify_points(body=b, points=[list(p)])
+                if r["results"][0]["class"] == "on":
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def _extrude_face_sketch(self, f, caps, expr):
+        (fc, fr, ip, _), span = caps[0]
+        name = f"{f.name} face"
+        self._free_name(name)
+        self.d.cmd.sketch.create(plane={"origin": list(fr.o), "x_dir": list(fr.x),
+                                        "y_dir": list(fr.y)}, name=name)
+        self._draw_face(fc, fr)
+        self.d.cmd.sketch.finish()
+        side = "positive" if dot(unit(f.spec.direction), fr.n) >= 0 else "negative"
+        self.d.cmd.solid.extrude(sketch=name, profiles=[{"point": list(fr.to2(ip))}],
+                                 distance=_mag(expr), direction=side, name=f.name,
+                                 operation=f.spec.operation)
+        self.rep["features"].append(f.name)
+        self.rep["warnings"].append(f"{f.name}: its model face is not on the model here; "
+                                    "extruded Fusion's face from a sketch")
+        return True
+
+    def _draw_face(self, fc, fr):
+        cmd = self.d.cmd.sketch
+        for lp in fc.loops:
+            for e, _ in lp:
+                c = e.curve
+                a, b = list(fr.to2(e.start)), list(fr.to2(e.end))
+                if c is not None and c.kind in ("circle", "ellipse") and c.major is not None:
+                    pts = F.arc_points(e, 4)
+                    if norm(sub(e.start, e.end)) < 1e-9:
+                        o = fr.to2(c.point)
+                        cmd.circle.center(center=list(o), radius=c.radius)
+                    else:
+                        cmd.arc.three_point(start=a, through=list(fr.to2(pts[2])), end=b)
+                elif c is not None and c.kind == "spline":
+                    pts = F.arc_points(e, 48)
+                    cmd.spline.control_point(points=[list(fr.to2(p)) for p in pts], degree=1)
+                else:
+                    cmd.line(points=[a, b])
 
     def _touching(self, tool):
         bb = F.bbox(F.body_points(tool))
@@ -900,12 +1410,103 @@ class Replay:
                             hit = True
             if hit:
                 picks.append(list(m0))
+        for q in self._round_edges(r):
+            if all(norm(sub(q, x)) > 1e-6 for x in picks):
+                picks.append(q)
         if not picks:
             self.rep["warnings"].append(f"{f.name}: no edges matched")
             return
-        self.d.cmd.solid.fillet(edges=picks, radius=_mag(f.params["Radius"]), name=f.name)
+        rad = _mag(f.params["Radius"])
+        try:
+            self.d.cmd.solid.fillet(edges=picks, radius=rad, name=f.name)
+        except Exception as e:  # noqa: BLE001
+            if "not supported" not in str(e) and "SMLib" not in str(e):
+                raise
+            # keep the edges SolidCraft can round; name the rest
+            ok = [p for p in picks if self._dry("solid.fillet", {"edges": [p], "radius": rad})]
+            while ok and not self._dry("solid.fillet", {"edges": ok, "radius": rad}):
+                ok.pop()
+            if not ok:
+                raise
+            self.d.cmd.solid.fillet(edges=ok, radius=rad, name=f.name)
+            left = [[round(c, 3) for c in p] for p in picks if p not in ok]
+            self.rep["warnings"].append(f"{f.name}: {len(left)} of {len(picks)} edges left "
+                                        f"sharp, SolidCraft cannot round them: {left} "
+                                        f"({str(e)[:100]})")
+            picks = ok
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q] for q in picks]
+
+    def _dry(self, command, params):
+        """Whether a command would succeed here (run and rolled back)."""
+        try:
+            self.d.batch(commands=[{"command": command, "params": params}], dry_run=True)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _round_edges(self, r):
+        """Edges a fillet of radius r rounds, of any kind: a straight edge
+        running along a final round (cylinder) of that radius, or a circular
+        one about a final torus of it, a little way off the round's spine
+        (r / sin(half the faces' angle))."""
+        picks = []
+        tol = max(0.03 * r, 1e-3)
+        for b in self.bodies():
+            faces = {x["name"]: x for x in self.faces(b)}
+            for e in self.edges(b):
+                a, c, m = tuple(e["start"]), tuple(e["end"]), tuple(e["mid"])
+                names = [_strip_index(x) for x in _split_top(e["name"])]
+                nrm = [faces.get(x, {}).get("plane_normal") for x in names]
+
+                def want(rr):
+                    """How far the edge lies from the spine of a round of
+                    radius rr on it: rr / cos(half the normals' angle)."""
+                    if len(nrm) == 2 and all(nrm):
+                        cphi = max(-1.0, min(1.0, dot(unit(nrm[0]), unit(nrm[1]))))
+                        if cphi > math.cos(math.radians(5)):
+                            return None       # (nearly) tangent faces: no corner
+                        h = math.cos(math.acos(cphi) / 2)
+                        return rr / h if h > 1e-6 else None
+                    return rr * math.sqrt(2)
+                if norm(sub(a, c)) < 1e-9 and e.get("length", 0) < 1e-9:
+                    continue
+                chord = norm(sub(a, c))
+                straight = norm(sub(mul(add(a, c), 0.5), m)) < 1e-6
+                if straight:
+                    u = unit(sub(c, a))
+                    for p, ax, rr, t0, t1, r0, r1 in self.final_cyls:
+                        if abs(r0 - r1) > TOL or abs(rr - r) > tol:
+                            continue
+                        if abs(abs(dot(ax, u)) - 1) > 1e-6:
+                            continue
+                        q = sub(m, p)
+                        tq = dot(q, ax)
+                        dist = norm(sub(q, mul(ax, tq)))
+                        w = want(rr)
+                        if w and abs(dist - w) < 0.02 * r and t0 - TOL <= tq <= t1 + TOL:
+                            picks.append(list(m))
+                            break
+                    continue
+                circ = _circle3(a, m, c) if chord > 1e-9 else None
+                if circ is None:
+                    continue
+                cc, nn, rho = circ
+                for p, ax, R, rm in self.final_tori:
+                    if abs(rm - r) > tol or abs(abs(dot(ax, nn)) - 1) > 1e-6:
+                        continue
+                    w = sub(cc, p)
+                    if norm(sub(w, mul(ax, dot(w, ax)))) > TOL:
+                        continue          # not on the torus's axis
+                    q = sub(m, p)
+                    z = dot(q, ax)
+                    rad = norm(sub(q, mul(ax, z)))
+                    dist = math.hypot(rad - R, z)
+                    w = want(rm)
+                    if w and abs(dist - w) < 0.02 * rm:
+                        picks.append(list(m))
+                        break
+        return picks
 
     # -- planes / mirrors ------------------------------------------------------
     def work_plane(self, f):
