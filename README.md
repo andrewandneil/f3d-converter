@@ -109,3 +109,7 @@ tests/            pytest suite (needs SolidCraft and the private
 Not affiliated with or endorsed by Autodesk. "Autodesk" and "Fusion" are
 trademarks of Autodesk, Inc. This project reads files for interoperability
 only.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

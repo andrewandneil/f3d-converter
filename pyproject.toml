@@ -7,6 +7,7 @@ name = "f3dconv"
 version = "0.1.0"
 description = "Reverse-engineered Autodesk Fusion .f3d to parametric SolidCraft .sc converter"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = ["solidcraft>=0.62"]
 
 [project.scripts]
