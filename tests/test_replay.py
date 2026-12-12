@@ -13,7 +13,7 @@ LEVER = os.path.join(HERE, "..", "samples", "panasonic-ju-455-lever.f3d")
 
 COB_ORDER = [
     "Sketch1", "Extrude1", "Fillet1", "Sketch3", "Extrude3", "Sketch2", "Extrude2",
-    "Plane1", "Sketch4", "Extrude8", "Extrude7", "Mirror3", "Extrude6", "Extrude4",
+    "Sketch4", "Extrude8", "Extrude7", "Mirror3", "Plane1", "Extrude6", "Extrude4",
     "Mirror1", "Mirror2", "Extrude5", "Chamfer2", "Chamfer1", "Sketch5", "Extrude9",
     "Chamfer4", "Chamfer3",
 ]

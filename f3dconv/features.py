@@ -195,3 +195,26 @@ def component_lists(ix: Index):
                 ids = [struct.unpack_from("<Q", ix.b, v + 24 + 11 * i)[0] for i in range(n)]
                 out.append((eid, ids))
     return out
+
+
+def timeline_lists(ix: Index):
+    """The timeline: a record whose payload is 00 00 01 [u64 owner] 00 00
+    [u32 n] then n x (01 [u64 item] 00 00), the items in timeline order
+    (the component's own list, component_lists, is in creation order).
+    [(record id, owner, [item ids])]."""
+    out = []
+    for eid, rs in ix.R.by_id.items():
+        for _, v, e in rs:
+            p = v + 20
+            if e - p < 15 + 11 * 4 or ix.b[p:p + 2] != b"\x00\x01" or ix.b[p + 10:p + 12] != b"\x00\x00":
+                continue
+            n = struct.unpack_from("<I", ix.b, p + 12)[0]
+            q = p + 16
+            if not 4 <= n <= (e - q) // 11 or q + 11 * n > e:
+                continue
+            if all(ix.b[q + 11 * i] == 1 and ix.b[q + 11 * i + 9:q + 11 * i + 11] == b"\x00\x00"
+                   for i in range(n)):
+                owner = struct.unpack_from("<Q", ix.b, p + 2)[0]
+                out.append((eid, owner, [struct.unpack_from("<Q", ix.b, q + 1 + 11 * i)[0]
+                                         for i in range(n)]))
+    return out

@@ -408,9 +408,14 @@ class Replay:
     # -- planning --------------------------------------------------------------
     def order(self):
         feats = [f for f in self.D.features if not f.suppressed]
-        stated = sorted((f for f in feats if f.state is not None), key=lambda f: f.state)
-        out = list(stated)
-        for f in sorted((f for f in feats if f.state is None), key=lambda f: f.eid or 0):
+        if any(f.tpos is not None for f in feats):
+            # Fusion's own timeline order; place only what it does not list
+            out = sorted((f for f in feats if f.tpos is not None), key=lambda f: f.tpos)
+            loose = [f for f in feats if f.tpos is None]
+        else:
+            out = sorted((f for f in feats if f.state is not None), key=lambda f: f.state)
+            loose = [f for f in feats if f.state is None]
+        for f in sorted(loose, key=lambda f: f.eid or 0):
             if f.kind == "sketch":
                 users = [i for i, g in enumerate(out)
                          if g.kind == "extrude" and g.sketch == f.sketch]
@@ -1553,7 +1558,10 @@ class Replay:
     # -- driver ------------------------------------------------------------------
     def run(self):
         self.bind_cache()
+        marker = None
         for f in self.order():
+            if f.rolled_back and marker is None:
+                marker = self._last_feature()
             try:
                 if f.kind == "sketch":
                     self.sketch(f)
@@ -1571,7 +1579,22 @@ class Replay:
                     self.rep["warnings"].append(f"{f.name}: unsupported feature type")
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"{f.name}: {e}")
+        if marker is not None:
+            # Fusion's timeline marker: the features after it are in the
+            # timeline but not computed
+            try:
+                self.d.cmd.timeline.roll_to(position=marker)
+                self.rep["marker"] = marker
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
+
+    def _last_feature(self):
+        """How many features SolidCraft's timeline holds now, or None."""
+        try:
+            return self.d.cmd.timeline.roll_to_end().get("features")
+        except Exception:  # noqa: BLE001
+            return None
 
     def rename_params(self):
         """Give SolidCraft's dimension parameters Fusion's names (d1, d2, ...),

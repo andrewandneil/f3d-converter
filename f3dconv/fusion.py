@@ -55,6 +55,8 @@ class Feature:
     rec: int | None = None            # primary record (holds the type marker)
     spec: object = None               # features.ExtrudeSpec for extrudes
     suppressed: bool = False
+    tpos: int | None = None           # position in the timeline list
+    rolled_back: bool = False         # after the timeline marker
 
     @property
     def name(self):
@@ -501,14 +503,39 @@ def _root_design(bulk, feats, sids):
                 f.spec = None
             if f.spec is not None and f.spec.sketch is not None and f.sketch is None:
                 f.sketch = f.spec.sketch
+    # the timeline: a list of the same items in timeline order; the
+    # computed features' states rise along it. Uncomputed features after the
+    # last computed one are past the timeline marker; before it, suppressed.
+    tl = None
+    for _, _, ids in FX.timeline_lists(ix):
+        pos = {i: k for k, i in enumerate(ids)}
+        fs = sorted((f for f in feats if f.rec in pos), key=lambda f: pos[f.rec])
+        st = [f.state for f in fs if f.state is not None]
+        if len(fs) >= max(2, sum(f.rec is not None for f in feats) // 2) and st == sorted(st) \
+                and (tl is None or len(fs) > tl[0]):
+            tl = (len(fs), pos)
+    if tl is not None:
+        for f in feats:
+            f.tpos = tl[1].get(f.rec)
+    marker = max((f.tpos for f in feats if f.tpos is not None and f.state is not None),
+                 default=None)
+    for f in feats:
+        past = marker is not None and f.tpos is not None and f.tpos > marker
         if f.kind not in ("sketch", "work_plane") and f.state is None and f.rec is not None:
-            f.suppressed = True
+            if past:
+                f.rolled_back = True
+            else:
+                f.suppressed = True
+        elif past:
+            f.rolled_back = True
     # Fusion stores no default body name: a new body is "Body<N>", N counting
     # the bodies made so far (one per selected profile region set)
     if any(f.spec is not None for f in feats):
         n = 0
+        later = sorted((f for f in feats if f.rolled_back and f.tpos is not None),
+                       key=lambda f: f.tpos)
         for f in sorted((f for f in feats if f.state is not None and not f.suppressed),
-                        key=lambda f: f.state):
+                        key=lambda f: f.state) + later:
             if f.kind == "extrude" and f.spec is not None and f.spec.operation == "new":
                 n += 1
                 if not f.creates or not _plain_name(f.creates):
