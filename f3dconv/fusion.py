@@ -176,7 +176,7 @@ def parse_features(bulk: bytes):
     for sid in sketch_ids:
         if sid not in known:
             feats.append(Feature("sketch", 0, sid, None, -1, -1, sketch=sid))
-    sk = sorted((f for f in feats if f.kind == "sketch"), key=lambda f: f.sketch)
+    sk = sorted((f for f in feats if f.kind == "sketch"), key=lambda f: (f.sketch is None, f.sketch or 0))
     for i, f in enumerate(sk, 1):
         f.ordinal = f.ordinal or i
         f.eid = f.eid if f.offset >= 0 else f.sketch

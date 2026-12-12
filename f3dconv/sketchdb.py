@@ -170,21 +170,60 @@ def _attr_u64(r, name):
     return _u64(r, j), j + 8
 
 
-def parse_point(eid, r):
-    v, j = _attr_u64(r, b"pt_tag")
-    if v is None:
-        return None
+def data_record(R, eid, tag, need):
+    """(record, payload offset) of an entity's geometry. Usually the record
+    carrying the attribute tag; in newer files that record can be a bare
+    header, and the payload is the entity's next record, which has no
+    attributes and starts its payload at byte 19."""
+    for k, (cls, v, e) in enumerate(R.by_id.get(eid) or []):
+        r = R.b[v:e]
+        if tag in r:
+            _, off = _attr_u64(r, tag)
+            if off > 0 and len(r) >= off + need:
+                return r, off
+        elif GEN not in r and len(r) >= 19 + need:
+            return r, 19
+    return None, -1
+
+
+def parse_point(eid, r, j=None):
+    if j is None:
+        v, j = _attr_u64(r, b"pt_tag")
+        if v is None:
+            return None
     x, y = _d(r, j + 19) * 10, _d(r, j + 27) * 10
     # flags: [j+14] origin, [j+16] fixed, [j+17] projected reference
     return Point(eid, (x, y), origin=r[j + 14:j + 17] == b"\x01\x01\x01",
                  projected=r[j + 17] == 1)
 
 
-def parse_curve(eid, r, cls_kind):
-    _, T = _attr_u64(r, b"crv_secondary_id")
+def curve_kind(r, T):
+    """line | circle | ellipse | None from the payload's leading doubles."""
+    if len(r) < T + 96:
+        return None
+    ds = [_d(r, T + 8 * k) for k in range(12)]
+    if not all(math.isfinite(v) for v in ds[:11]):
+        return None
+    a, b = ds[3:6], ds[6:9]
+    na, nb = math.hypot(*a), math.hypot(*b)
+    if abs(nb - 1) < 1e-9 and na > 1e-12 and abs(abs(sum(x * y for x, y in zip(a, b))) - na) < 1e-9 * max(1, na):
+        return "line"                  # delta and unit direction
+    if abs(na - 1) < 1e-9 and abs(abs(a[2]) - 1) < 1e-9 and abs(nb - 1) < 1e-9 and ds[9] > 0:
+        return "circle"                # normal (0,0,+-1), x-dir, radius
+    if abs(na - 1) < 1e-9 and abs(nb - 1) < 1e-9 and abs(a[2]) < 1e-9 and abs(b[2]) < 1e-9 \
+            and abs(sum(x * y for x, y in zip(a, b))) < 1e-9 and ds[9] > 0 and ds[10] > 0:
+        return "ellipse"               # major dir, minor dir, radii
+    return None
+
+
+def parse_curve(eid, r, cls_kind, T=None):
+    if T is None:
+        _, T = _attr_u64(r, b"crv_secondary_id")
     if T < 0:
         return None
     ds = [_d(r, T + 8 * k) for k in range(12)]
+    if cls_kind == "ellipse":
+        return _ellipse(eid, r, T, ds)
     refs = []
     q = T + 96
     while q < len(r) - 9 and len(refs) < 3:
@@ -217,6 +256,31 @@ def parse_curve(eid, r, cls_kind):
               radius=rad, c=(cx, cy), xdir=xd, a0=a0, sweep=sw, nz=nz)
     if not full:
         c.start, c.end = (refs[2], refs[1]) if len(refs) >= 3 else (None, None)
+    return c
+
+
+def _ellipse(eid, r, T, ds):
+    """centre(3), major dir(3), minor dir(3), major r, minor r, 0, start, sweep
+    (cm, rad), then refs centre, end, start like an arc."""
+    st, sw = _d(r, T + 96), _d(r, T + 104)
+    refs = []
+    q = T + 112
+    while q < len(r) - 9 and len(refs) < 3:
+        if r[q] == 1:
+            refs.append(_u64(r, q + 1))
+            q += 9
+        else:
+            q += 1
+            if q > T + 150:
+                break
+    full = abs(sw - 2 * math.pi) < 1e-9
+    c = Curve(eid, "ellipse", False, False, center=refs[0] if refs else None,
+              radius=ds[9] * 10, c=(ds[0] * 10, ds[1] * 10), xdir=(ds[3], ds[4]),
+              a0=st, sweep=sw, nz=1.0)
+    c.minor = ds[10] * 10
+    c.minor_dir = (ds[6], ds[7])
+    if not full and len(refs) >= 3:
+        c.start, c.end = refs[2], refs[1]
     return c
 
 
@@ -258,12 +322,17 @@ def parse_constraint(eid, r):
         return None
     ids, _, q = lst
     g = r.find(GEN, q)
-    if g < 0:
-        return None
-    t = g + len(GEN)
-    if r[t + 8] != 1:
-        return None
-    mask = _u32(r, t + 19)
+    if g >= 0:
+        t = g + len(GEN)
+        if r[t + 8] != 1:
+            return None
+        mask = _u32(r, t + 19)
+    else:
+        # newer files leave out the EntityGenesis attribute: the list is
+        # followed by 00, the owning sketch ref, two bytes, then the mask
+        if q + 16 > len(r) or r[q + 1] != 1:
+            return None
+        mask = _u32(r, q + 12)
     kind = CONSTRAINT_TYPES.get(mask, f"0x{mask:x}")
     return Constraint(eid, kind, mask, ids)
 
@@ -339,34 +408,29 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
             if abs(m[15] - 1) < 1e-9 and m[12] == m[13] == m[14] == 0:
                 sk.xform = tuple((m[4 * i], m[4 * i + 1], m[4 * i + 2], m[4 * i + 3] * 10)
                                  for i in range(3))
-        # classify member records
-        cls_kind = {}
+        # each member's data record and kind, by structure
+        sk.unknown = []
         for i in members:
-            r = R.body(i)
-            if r is None:
-                continue
-            c = R.first(i)[0]
-            if b"pt_tag" in r:
-                cls_kind[c] = "point"
-            elif b"crv_secondary_id" in r:
-                _, T = _attr_u64(r, b"crv_secondary_id")
-                # arcs/circles have a unit normal at doubles 3..5, lines a delta
-                n = [_d(r, T + 8 * k) for k in (3, 4, 5)]
-                circ = abs(math.hypot(*n) - 1) < 1e-9 and abs(abs(n[2]) - 1) < 1e-9
-                cls_kind.setdefault(c, "circle" if circ else "line")
-        for i in members:
-            r = R.body(i)
-            if r is None:
-                continue
-            k = cls_kind.get(R.first(i)[0])
-            if k == "point":
-                pt = parse_point(i, r)
+            whole = b"".join(R.b[v:e] for _, v, e in R.by_id.get(i) or [])
+            if b"pt_tag" in whole:
+                r, j = data_record(R, i, b"pt_tag", 35)
+                pt = parse_point(i, r, j) if r is not None else None
                 if pt:
                     sk.points[i] = pt
-            elif k in ("line", "circle"):
-                cv = parse_curve(i, r, k)
-                if cv:
-                    sk.curves[i] = cv
+                continue
+            if b"crv_secondary_id" not in whole:
+                continue
+            r, T = data_record(R, i, b"crv_secondary_id", 96)
+            if r is None:
+                sk.unknown.append(i)
+                continue
+            k = curve_kind(r, T)
+            if k is None:
+                sk.unknown.append(i)
+                continue
+            cv = parse_curve(i, r, k, T)
+            if cv:
+                sk.curves[i] = cv
         # resolve line endpoints by position
         for cv in sk.curves.values():
             if cv.kind == "line":
