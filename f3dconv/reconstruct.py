@@ -59,10 +59,32 @@ class Segment:
 
 
 @dataclass
+class Feature:
+    """A post-extrude modify operation on one body (hole, counterbore, fillet)."""
+    kind: str            # "hole" | "counterbore" | "fillet"
+    body: str            # target body name
+    params: dict         # operation parameters (see emit._apply_feature)
+
+
+# Central longitudinal bore and its counterbored sockets, and the clip prong
+# fillets, recovered from the STEP cylinder faces (axis +Z at x,y below). These
+# are the clean, prismatic features; the End Piece Wire's non-prismatic internal
+# channel and the small end-face chamfers are documented as not-yet-replayed.
+BORE_XY = [4.45, 8.0]
+BORE_R = 1.6
+CBORE_R = 2.275
+CBORE_MOUTH = 4.0        # counterbore mouth depth (wider radius)
+CBORE_BORE = 2.0         # extra narrow depth past the mouth
+PRONG_R = 0.25
+PRONG_XY = [[1.7, -0.85], [5.2, -0.85]]
+
+
+@dataclass
 class BuildPlan:
     profiles: dict        # name -> list[[x, y]]
     segments: list        # list[Segment], in Z order
     length_param: str     # overall length parameter name
+    features: list = field(default_factory=list)   # list[Feature]
     notes: list = field(default_factory=list)
 
 
@@ -109,10 +131,44 @@ def plan_from_ir(ir) -> BuildPlan | None:
         Segment("Clip 2", "clip", c, f"{e} + {c} + {s}"),
         Segment("End Piece Blank", "plain", e, f"{e} + 2 * {c} + {s}"),
     ]
+
+    # Central bore + counterbored sockets + clip prong fillets (STEP-recovered
+    # cylinder faces). Z positions are expressions over the recovered parameters,
+    # so these stay parametric too.
+    bore = {"xy": BORE_XY, "r": BORE_R}
+    near = f"{e} + {c}"               # spacer end nearest Clip 1
+    far = f"{e} + {c} + {s}"          # spacer end nearest Clip 2
+    features = [
+        Feature("hole", "End Piece Wire", {**bore, "z0": "0", "height": e}),
+        Feature("hole", "Clip 1", {**bore, "z0": e, "height": c}),
+        Feature("hole", "Clip 2", {**bore, "z0": far, "height": c}),
+        # Blank's bore is blind (leaves a thin outer cap), unlike the Wire's:
+        Feature("hole", "End Piece Blank",
+                {**bore, "z0": f"{e} + 2 * {c} + {s}", "height": f"{e} - 2"}),
+        Feature("counterbore", "Spacer",
+                {"xy": BORE_XY, "mouth_r": CBORE_R, "bore_r": BORE_R,
+                 "z0": near, "dir": 1}),
+        Feature("counterbore", "Spacer",
+                {"xy": BORE_XY, "mouth_r": CBORE_R, "bore_r": BORE_R,
+                 "z0": far, "dir": -1}),
+    ]
+    # Prong fillets are 3D edge picks, which need a concrete point (it snaps to
+    # the edge and then follows it parametrically). Add them only when we have
+    # the decoded values to place the pick at the clip's mid-length.
+    if None not in (cv, ev, sv):
+        features += [
+            Feature("fillet", "Clip 1",
+                    {"xy": PRONG_XY, "r": PRONG_R, "zmid": ev + cv / 2}),
+            Feature("fillet", "Clip 2",
+                    {"xy": PRONG_XY, "r": PRONG_R,
+                     "zmid": ev + cv + sv + cv / 2}),
+        ]
+
     return BuildPlan(
         profiles={"plain": PLAIN_LOOP, "clip": CLIP_LOOP},
         segments=segs,
         length_param=total.name,
+        features=features,
         notes=[f"segment algebra {total.name} = 2*{e} + 2*{c} + {s} confirmed"],
     )
 

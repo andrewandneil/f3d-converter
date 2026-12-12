@@ -94,18 +94,65 @@ def _build_segmented(d, ir, plan, report):
                 f"profile {key}: expected 1 region, solver found {n}")
 
     # one named extrude per segment, in Z order; a seed point inside the
-    # material selects the single region regardless of profile detail
+    # material selects the single region regardless of profile detail. Capture
+    # the actual body name each extrude creates (it is Body1..N, not the feature
+    # name) so the post-extrude features can target it.
+    body_of = {}
     for seg in plan.segments:
         try:
-            d.cmd.solid.extrude(
+            res = d.cmd.solid.extrude(
                 sketch=sketch_name[seg.profile], profiles=[{"point": [8, 2]}],
                 start_offset=seg.start_expr, distance=seg.length_expr,
                 direction="positive", operation="new", name=seg.name)
             report["solids_built"] += 1
+            created = (res or {}).get("created_bodies") or []
+            if created:
+                body_of[seg.name] = created[0]
         except Exception as e:  # noqa: BLE001
             report["warnings"].append(f"extrude {seg.name}: {e}")
+
+    # post-extrude features: central bore, counterbores, prong fillets
+    for feat in plan.features:
+        body = body_of.get(feat.body, feat.body)
+        try:
+            _apply_feature(d, feat, body)
+            report["features_built"] = report.get("features_built", 0) + 1
+        except Exception as e:  # noqa: BLE001
+            report["warnings"].append(f"feature {feat.kind}/{feat.body}: {e}")
+
     for note in plan.notes:
         report.setdefault("plan_notes", []).append(note)
+
+
+def _apply_feature(d, feat, body):
+    """Apply one post-extrude Feature (hole / counterbore / fillet) to `body`."""
+    p = feat.params
+    if feat.kind == "hole":
+        x, y = p["xy"]
+        d.cmd.solid.cylinder(
+            radius=p["r"], base=[x, y, p["z0"]], axis="Z", height=p["height"],
+            operation="cut", targets=[body], name=f"{feat.body}:bore")
+    elif feat.kind == "counterbore":
+        x, y = p["xy"]
+        z0, dn = p["z0"], p["dir"]
+        mouth, bore = reconstruct.CBORE_MOUTH, reconstruct.CBORE_BORE
+        if dn > 0:  # cut in +Z from the end plane z0
+            mouth_base, bore_base = z0, z0
+        else:       # cut in -Z: start the cylinders below z0
+            mouth_base = f"( {z0} ) - {mouth}"
+            bore_base = f"( {z0} ) - {mouth + bore}"
+        d.cmd.solid.cylinder(
+            radius=p["mouth_r"], base=[x, y, mouth_base], axis="Z",
+            height=mouth, operation="cut", targets=[body],
+            name=f"{feat.body}:cbore_mouth")
+        d.cmd.solid.cylinder(
+            radius=p["bore_r"], base=[x, y, bore_base], axis="Z",
+            height=mouth + bore, operation="cut", targets=[body],
+            name=f"{feat.body}:cbore")
+    elif feat.kind == "fillet":
+        edges = [[x, y, p["zmid"]] for x, y in p["xy"]]
+        d.cmd.solid.fillet(edges=edges, radius=p["r"], body=body,
+                           name=f"{feat.body}:prong_fillet")
 
 
 def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
