@@ -362,6 +362,91 @@ def extract_feature_distances(bulk: bytes):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Feature timeline: the ordered feature records in the body-recipe region.
+# Each record is anchored by a UTF-16 type marker ("Extrude", "Chamfer",
+# "Mirror", "WorkPlane"); its parameters follow as [value][tag] pairs, and its
+# entity references (owning sketch, profile curves, edges) are inline
+# [0x01][u64 id][0x0000] refs. We capture type, order, the numeric parameters,
+# and the owning-sketch id for extrudes.
+# ---------------------------------------------------------------------------
+
+FEATURE_MARKERS = {
+    "Extrude": "extrude",
+    "Chamfer": "chamfer",
+    "FilletEdge": "fillet",
+    "Mirror": "mirror",
+    "WorkPlane": "work_plane",
+}
+
+# The design's five sketch entity ids (from the SketchesRoot membership list).
+# An extrude record names one of these as its owning sketch.
+def _sketch_ids(bulk: bytes) -> set[int]:
+    lo = bulk.find(b"SketchesRoot")
+    if lo == -1:
+        return set()
+    out = set()
+    i = lo
+    end = min(len(bulk), lo + 200)
+    while i < end - 11:
+        if bulk[i] == 1 and bulk[i + 9] == 0 and bulk[i + 10] == 0:
+            idv = struct.unpack_from('<Q', bulk, i + 1)[0]
+            if 100 < idv < 100000:   # sketch ids are 199, 1216, 1664, 2025, 5373
+                out.add(idv)
+                i += 11
+                continue
+        i += 1
+    return out
+
+
+def extract_feature_timeline(bulk: bytes, start: int | None = None):
+    """Recover the ordered feature timeline from the body-recipe region.
+
+    Returns a list of dicts in stream (timeline) order:
+        {"type", "offset", "params": {tag: value, ...}, "sketch_ref": id|None}
+    `params` carries the numeric strings that precede AlongDistance / Distance /
+    Side1Offset / TaperAngle markers (the extrude distance, chamfer setback,
+    taper, etc.). `sketch_ref` is the owning sketch id for an extrude.
+    """
+    if start is None:
+        start = bulk.find(b"BodiesRoot")
+        start = 0 if start == -1 else start
+    sketch_ids = _sketch_ids(bulk)
+    strs = list(iter_utf16_strings(bulk, start, len(bulk), maxlen=64))
+    # index feature-marker occurrences
+    feats = []
+    for k, (off, s) in enumerate(strs):
+        if s in FEATURE_MARKERS:
+            feats.append((off, FEATURE_MARKERS[s], k))
+    out = []
+    for n, (off, ftype, k) in enumerate(feats):
+        k_next = feats[n + 1][2] if n + 1 < len(feats) else len(strs)
+        params = {}
+        # value-before-tag pairs within this feature's string span
+        for j in range(k, k_next):
+            o, s = strs[j]
+            if s in ("AlongDistance", "Distance", "Side1Offset", "Side2Offset",
+                     "ProfileOffset", "TaperAngle") and j > 0:
+                val = strs[j - 1][1]
+                params[s] = val
+        sketch_ref = None
+        if ftype == "extrude":
+            o_hi = feats[n + 1][0] if n + 1 < len(feats) else len(bulk)
+            i = off
+            while i < o_hi - 11:
+                if bulk[i] == 1 and bulk[i + 9] == 0 and bulk[i + 10] == 0:
+                    idv = struct.unpack_from('<Q', bulk, i + 1)[0]
+                    if idv in sketch_ids:
+                        sketch_ref = idv
+                        break
+                    i += 11
+                    continue
+                i += 1
+        out.append({"type": ftype, "offset": off, "params": params,
+                    "sketch_ref": sketch_ref})
+    return out
+
+
 REGION_MARKERS = [
     b"AssetSettings", b"ComponentsRoot", b"ComponentInstancesRoot",
     b"SketchesRoot", b"BodiesRoot", b"WorkingModelPlaceholderRoot",

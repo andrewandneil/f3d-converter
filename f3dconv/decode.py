@@ -4,7 +4,8 @@ import struct, math
 
 from . import container as C
 from . import neutron as N
-from .ir import DesignIR, UserParameter, Sketch, SketchPoint, FeatureExtent, CM_TO_MM
+from .ir import (DesignIR, UserParameter, Sketch, SketchPoint, FeatureExtent,
+                 TimelineFeature, CM_TO_MM)
 
 
 def _component_name(bulk: bytes) -> str:
@@ -108,6 +109,12 @@ def decode_f3d(path: str) -> DesignIR:
     # feature census / timeline types
     census, _raw = N.parse_feature_census(bulk)
     ir.feature_census = census
+
+    # ordered feature timeline (types, numeric params, owning sketch refs)
+    for i, f in enumerate(N.extract_feature_timeline(bulk)):
+        ir.timeline.append(TimelineFeature(
+            index=i, type=f["type"], params=f["params"],
+            sketch_ref=f["sketch_ref"], offset=f["offset"]))
 
     # unit systems present
     for us in ("CmMKSUnitSystemName", "MmMKSUnitSystemName", "MMKSUnitSystemName",

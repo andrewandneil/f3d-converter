@@ -177,3 +177,28 @@ def test_reconstruct_plan_from_parameters(ir):
     matched, total, _ = verify_loops_against_decode(
         ir, list(plan.profiles.values()))
     assert matched >= 0.85 * total
+
+
+def test_feature_timeline_decoded(ir):
+    # The ordered feature recipe is recovered from the body-recipe region.
+    tl = ir.timeline
+    assert len(tl) >= 15
+    types = [f.type for f in tl]
+    assert types.count("extrude") >= 7
+    assert types.count("chamfer") == 4
+    assert types.count("mirror") == 3
+    assert "work_plane" in types
+    # the clip prong rounds are chamfers (1 mm, 2 mm), not fillets
+    chamfer_d = [f.params.get("Distance") for f in tl if f.type == "chamfer"]
+    assert "1 mm" in chamfer_d and "2 mm" in chamfer_d
+    assert "0.4 mm" in chamfer_d and "1.2 mm" in chamfer_d
+    # the cavity-carving cut extrudes have negative distances
+    along = [f.params.get("AlongDistance", "") for f in tl if f.type == "extrude"]
+    assert any(v.startswith("-7") for v in along)
+    assert any(v.startswith("-4") for v in along)
+    assert any(v.startswith("-6") for v in along)
+    # at least one extrude names its owning sketch id
+    assert any(f.sketch_ref for f in tl if f.type == "extrude")
+    # the first extrude's distance references a recovered parameter
+    assert any("led_spacer_length" in f.params.get("AlongDistance", "")
+               for f in tl if f.type == "extrude")

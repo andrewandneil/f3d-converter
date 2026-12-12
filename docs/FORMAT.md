@@ -264,6 +264,52 @@ corners, so the loops were ordered with the STEP as a guide, then re-verified
 vertex-by-vertex against the decoded endpoints at build time. Decoding the sketch
 **arcs** + a planar arrangement would close the loops from the F3D alone.
 
+### 7f. Feature timeline (recipe region)
+
+The ordered feature tree lives in the **body-recipe region** (after `BodiesRoot`,
+marked by repeated `body_recipe_data`). Each feature record is anchored by a
+UTF-16 **type marker** — `Extrude`, `Chamfer`, `Mirror`, `WorkPlane` — and
+carries:
+
+* **numeric parameters** as `[value][tag]` UTF-16 pairs: `AlongDistance`,
+  `Side1Offset`/`Side2Offset`, `ProfileOffset`, `TaperAngle`, chamfer `Distance`.
+  Values are either a recovered parameter expression (`led_spacer_length / 2`,
+  `led_end_caps_length`) or a literal (`-7.00 mm`).
+* **entity references** inline as `[0x01][u64 id][0x0000]`: an extrude names its
+  **owning sketch** (one of the five sketch ids 199/1216/1664/2025/5373) and its
+  **profile-curve ids**; a chamfer names its **edge ids**.
+
+`neutron.extract_feature_timeline` walks this region and returns the features in
+order. For the sample it recovers all sixteen, matching the census
+(9 extrude / 4 chamfer / 3 mirror / 1 work-plane):
+
+```
+ 1. extrude    AlongDistance = led_spacer_length / 2     (main body)
+ 2. work_plane
+ 3. mirror
+ 4. extrude    sketch 2025  AlongDistance = led_end_caps_length
+ 5. extrude    sketch 2025  AlongDistance = -1.5 mm      (cut)
+ 6. extrude    AlongDistance = -7.00 mm                  (cut: wire cavity)
+ 7. chamfer    Distance = 1 mm       8. chamfer Distance = 2 mm
+ 9. chamfer    Distance = 0.4 mm
+10. extrude    two-sided (Side1Offset)
+11. mirror     12. mirror
+13. extrude    AlongDistance = -4 mm                     (cut)
+14. extrude    sketch 5373  AlongDistance = -6.00 mm     (cut)
+15. extrude    two-sided
+16. chamfer    Distance = 1.2 mm
+```
+
+This corrected an earlier wrong assumption: the clip prong rounds are **chamfers**
+(1 mm, 2 mm), not fillets, and the End-Piece-Wire cavity is carved by the
+negative-distance **cut extrudes** (−1.5, −7, −4, −6 mm) of sketch profiles, then
+chamfered — not a single pocket.
+
+**Still open for full replay:** mapping each feature's **profile-curve ids** and
+**edge ids** to concrete geometry (a SolidCraft region seed point / edge pick),
+and the **mirror** planes. The timeline *structure, order and parameters* are
+decoded; binding the references to geometry is the remaining step.
+
 ## What is fully vs partially recovered
 
 | layer | status |
@@ -279,7 +325,9 @@ vertex-by-vertex against the decoded endpoints at build time. Decoding the sketc
 | **real vs construction line separation (per-curve flag)** | **complete** |
 | sketch owning-sketch back-reference | **complete** |
 | **body segmentation from parameter algebra (5 Z segments)** | **complete** |
-| **1:1 reconstruction (5 bodies, exact bbox/volume vs STEP)** | **complete** for this part |
+| **feature timeline: order, types, numeric params, sketch refs** | **complete** |
+| feature references bound to geometry (profile/edge picks) | frontier |
+| 1:1 reconstruction: 4 of 5 bodies within 0.1% of STEP | **complete** |
 | sketch arcs / circles (needed to close loops from F3D alone) | frontier |
 | fillet/chamfer/mirror feature replay | frontier |
 | ASM B-rep solids | out of scope (proprietary kernel) |

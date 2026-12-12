@@ -37,6 +37,12 @@ def main(argv=None):
         print(f"component      : {ir.component_name}")
         print(f"unit systems  : {', '.join(ir.unit_systems)}")
         print(f"feature census: {ir.feature_census}")
+        if ir.timeline:
+            print(f"timeline       : {len(ir.timeline)} features (recipe order)")
+            for f in ir.timeline:
+                ps = ", ".join(f"{k}={v}" for k, v in f.params.items())
+                sk = f" sketch={f.sketch_ref}" if f.sketch_ref else ""
+                print(f"    {f.index + 1:2d}. {f.type:<10}{sk}  {ps}")
         print(f"bodies         : {ir.body_count}")
         print(f"brep blobs     : {len(ir.brep_files)}")
         print(f"parameters     : {len(ir.parameters)} "

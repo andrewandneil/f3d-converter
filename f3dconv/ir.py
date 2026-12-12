@@ -51,6 +51,16 @@ class FeatureExtent:
 
 
 @dataclass
+class TimelineFeature:
+    """One decoded feature in the recipe timeline, in stream order."""
+    index: int
+    type: str                           # extrude | chamfer | mirror | work_plane
+    params: dict = field(default_factory=dict)   # tag -> value string
+    sketch_ref: int | None = None       # owning sketch id (extrudes)
+    offset: int = 0
+
+
+@dataclass
 class DesignIR:
     source: str
     doc_type: str = ""
@@ -63,6 +73,7 @@ class DesignIR:
     body_count: int = 0
     sketches: list[Sketch] = field(default_factory=list)
     extents: list[FeatureExtent] = field(default_factory=list)
+    timeline: list[TimelineFeature] = field(default_factory=list)
     brep_files: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -79,6 +90,7 @@ class DesignIR:
             "parameters_with_expression": sum(1 for p in self.parameters if p.expression),
             "user_parameters": len(self.user_parameters),
             "feature_extents": len(self.extents),
+            "timeline_features": len(self.timeline),
             "feature_census": self.feature_census,
             "catalog_types": len(self.catalog),
             "bodies": self.body_count,
