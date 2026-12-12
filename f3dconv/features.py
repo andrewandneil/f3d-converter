@@ -218,3 +218,32 @@ def timeline_lists(ix: Index):
                 out.append((eid, owner, [struct.unpack_from("<Q", ix.b, q + 1 + 11 * i)[0]
                                          for i in range(n)]))
     return out
+
+
+def component_name(ix: Index, comp):
+    """A component record's (class 397) name: [u32 n][UTF-16 name] at
+    payload offset 593, or None."""
+    for c, v, e in ix.R.by_id.get(comp) or []:
+        if c != "397" or e - v < 620:
+            continue
+        n = struct.unpack_from("<I", ix.b, v + 612)[0]
+        if 0 < n < 256 and v + 616 + 2 * n <= e:
+            try:
+                return ix.b[v + 616:v + 616 + 2 * n].decode("utf-16le")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def owning_component(ix: Index, list_rec):
+    """The component (class 397 record) whose feature list is list_rec:
+    component -> its class-450 record -> the list. -> (component, is_root)
+    or (None, False); the root's 450 record also owns the timeline."""
+    cls = {i: {r[0] for r in rs} for i, rs in ix.R.by_id.items() if rs}
+    holders = [i for i, c in cls.items() if "450" in c and list_rec in ix.refs(i)]
+    for h in holders:
+        for i, c in cls.items():
+            if "397" in c and any(h in ix.refs(i, k) for k in range(len(ix.R.by_id[i]))):
+                roots = {o for _, o, _ in timeline_lists(ix)}
+                return i, h in roots
+    return None, False

@@ -408,6 +408,7 @@ class Design:
     params: list          # user parameters [(name, expr)]
     sketches: dict = None  # sketch id -> sketchdb.Sketch (entities, constraints, dims)
     param_names: dict = None  # parameter entity id -> name (d1.., user names)
+    component: str | None = None  # the component the timeline builds in (None: root)
 
 
 def load(path: str) -> Design:
@@ -415,7 +416,7 @@ def load(path: str) -> Design:
     cont = open_f3d(path)
     bulk = cont.design.bulk
     feats, sids, bodies = parse_features(bulk)
-    feats, sids = _root_design(bulk, feats, sids)
+    feats, sids, comp = _root_design(bulk, feats, sids)
     params = [(p.name, p.expression) for p in
               _user_params(bulk)]
     from . import sketchdb
@@ -429,7 +430,8 @@ def load(path: str) -> Design:
     except Exception:  # noqa: BLE001
         pnames = {}
     _bind_feature_params(bulk, feats, sketches, pnames)
-    return Design(path, feats, sids, bodies, load_cache(path, bulk), params, sketches, pnames)
+    return Design(path, feats, sids, bodies, load_cache(path, bulk), params, sketches, pnames,
+                  comp)
 
 
 def _bind_feature_params(bulk, feats, sketches, pnames):
@@ -476,11 +478,11 @@ def _root_design(bulk, feats, sids):
     best = None
     if placed:
         first = min(placed, key=lambda f: f.offset)
-        for _, ids in FX.component_lists(ix):
+        for lid, ids in FX.component_lists(ix):
             if first.rec in ids:
                 hit = sum(1 for f in placed if f.rec in ids)
                 if best is None or hit > best[0]:
-                    best = (hit, set(ids))
+                    best = (hit, set(ids), lid)
         if best is not None and best[0] < len(placed):
             keep = best[1]
             feats = [f for f in feats if f.rec in keep or f.offset < 0]
@@ -542,7 +544,13 @@ def _root_design(bulk, feats, sids):
                     f.creates = f"Body{n}"
             elif f.creates and not _plain_name(f.creates):
                 f.creates = None
-    return feats, sids
+    # the component these features belong to (None: the root)
+    comp = None
+    if best is not None:
+        cid, is_root = FX.owning_component(ix, best[2])
+        if cid is not None and not is_root:
+            comp = FX.component_name(ix, cid)
+    return feats, sids, comp
 
 
 def _plain_name(s):

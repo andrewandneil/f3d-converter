@@ -1617,6 +1617,13 @@ class Replay:
     # -- driver ------------------------------------------------------------------
     def run(self):
         self.bind_cache()
+        if self.D.component:
+            # the timeline builds in a component of the root, as in Fusion
+            try:
+                self.d.cmd.component.create(name=self.D.component, activate=True)
+                self.rep["component"] = self.D.component
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"component {self.D.component}: {e}")
         marker = None
         for f in self.order():
             if f.rolled_back and marker is None:
