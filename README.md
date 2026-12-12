@@ -13,16 +13,21 @@ This is a clean-room reverse-engineering effort — see
 |---|---|
 | `.f3d` ZIP container + manifests + thumbnail | ✅ complete |
 | Neutron Meta/Bulk framing + type catalog + entity index | ✅ complete |
-| parameter table (auto `d1..dN` + named user parameters) | ✅ names complete |
+| parameter table (auto `d1..dN` + named user parameters) | ✅ complete |
+| **parameter values + expressions (all 76, incl. dependent exprs)** | ✅ complete |
+| **feature extents / extrude distances (expressions)** | ✅ complete |
 | feature census / timeline (sketch, extrude, fillet, chamfer, mirror, …) | ✅ complete |
 | unit systems, component name | ✅ complete |
 | sketch geometry (vertex cloud, mm) | 🟡 partial |
-| parameter values/expressions, faithful feature replay | 🔜 frontier (needs Fusion schema) |
+| faithful curve typing + closed profiles, feature replay | 🔜 frontier (positional Geometry schema) |
 | ASM B-rep solids (`.smb`) | ⛔ out of scope (proprietary kernel) |
 
-The emitter builds the `.sc` through SolidCraft's own API, so output is always
-a valid, openable document. Today it carries the recovered **user parameters**
-and the recovered **sketch vertices**; deeper feature fidelity is the next phase.
+The emitter builds the `.sc` through SolidCraft's own API, so output is always a
+valid, openable document. It carries the recovered **user parameters with their
+real expressions** — verified evaluating correctly in SolidCraft, e.g.
+`led_spacer_length = led_total_length - (clip_width*2 + led_end_caps_length*2) = 100 mm`
+with the full dependency graph — plus the recovered sketch vertices. Faithful
+curve/profile reconstruction is the next phase.
 
 ## Install
 

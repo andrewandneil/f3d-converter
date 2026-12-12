@@ -36,6 +36,26 @@ def test_parameters(ir):
     }
 
 
+def test_all_parameters_have_expressions(ir):
+    assert all(p.expression for p in ir.parameters)
+
+
+def test_user_parameter_expressions(ir):
+    by = {p.name: p.expression for p in ir.user_parameters}
+    assert by["clip_width"] == "10 mm"
+    assert by["led_total_length"] == "140 mm"
+    assert by["led_end_caps_length"] == "10 mm"
+    assert by["led_spacer_length"] == \
+        "led_total_length - ( clip_width * 2 + led_end_caps_length * 2 )"
+
+
+def test_feature_extents(ir):
+    exprs = {e.expression for e in ir.extents}
+    assert "led_spacer_length / 2" in exprs
+    assert "led_end_caps_length" in exprs
+    assert len(ir.extents) >= 7
+
+
 def test_catalog_and_bodies(ir):
     assert ir.body_count == 13
     assert ir.catalog.get("MSketch", 0) > 100

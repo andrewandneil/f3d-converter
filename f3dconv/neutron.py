@@ -255,6 +255,113 @@ def _try_census_entries(d, i, ntypes):
 # Region map: named roots and markers in the bulk stream
 # ---------------------------------------------------------------------------
 
+def iter_utf16_strings(d, lo=0, hi=None, maxlen=256):
+    """Yield (offset, string) for every length-prefixed UTF-16 string in [lo,hi)."""
+    hi = len(d) if hi is None else min(hi, len(d))
+    i = lo
+    while i < hi - 4:
+        s, j = read_lp_utf16(d, i, maxlen=maxlen)
+        if s is not None and j > i and len(s) >= 1:
+            yield i, s
+            i = j
+        else:
+            i += 1
+
+
+def extract_user_parameters(bulk: bytes):
+    """Recover named user parameters with their expressions.
+
+    Each user-parameter record serialises as the ordered UTF-16 run
+        [expression][comment "User Parameter"][unit][name]
+    so for every "User Parameter" comment we take the preceding string as the
+    expression and the following two as unit and name.
+    Returns {name: {"expression", "unit"}}.
+    """
+    comment = "User Parameter"
+    out = {}
+    anchor = comment.encode("utf-16-le")
+    s = 0
+    while True:
+        j = bulk.find(anchor, s)
+        if j == -1:
+            break
+        s = j + 1
+        # strings in a window around this comment
+        win = list(iter_utf16_strings(bulk, max(0, j - 300), j + 200))
+        # index of the comment itself
+        ci = next((k for k, (o, v) in enumerate(win) if o == j - 4 or v == comment and abs(o - j) <= 4), None)
+        if ci is None:
+            # locate by value
+            ci = next((k for k, (o, v) in enumerate(win) if v == comment), None)
+        if ci is None or ci == 0 or ci + 2 >= len(win):
+            continue
+        expr = win[ci - 1][1]
+        unit = win[ci + 1][1]
+        name = win[ci + 2][1]
+        if name and all(c.isalnum() or c == "_" for c in name) and not name[0].isdigit():
+            out[name] = {"expression": expr, "unit": unit}
+    return out
+
+
+import re as _re
+_DIM_NAME = _re.compile(r"^d\d+$")
+
+
+def extract_dimension_expressions(bulk: bytes):
+    """Recover auto dimension parameters (d1..dN) and their expressions.
+
+    A dimension serialises as [expression][display name][...][unit][param dN];
+    we pair each dN name with the nearest preceding non-boilerplate string.
+    Returns {name: {"expression", "unit"}}.
+    """
+    strs = list(iter_utf16_strings(bulk, 0, len(bulk), maxlen=96))
+    out = {}
+    for idx, (off, s) in enumerate(strs):
+        if not _DIM_NAME.match(s):
+            continue
+        unit = "mm"
+        for k in range(idx - 1, max(-1, idx - 7), -1):
+            cand = strs[k][1]
+            if cand in ("mm", "deg", "rad", "cm", "in") or cand.startswith("Linear") \
+                    or cand.startswith("Angular") or cand.startswith("Diameter") \
+                    or cand.startswith("Radial") or _DIM_NAME.match(cand):
+                if cand in ("mm", "deg", "rad", "cm", "in"):
+                    unit = cand
+                continue
+            out[s] = {"expression": cand, "unit": unit}
+            break
+    return out
+
+
+# Feature extent/value typing tags that are followed in the stream by having
+# their value expression *precede* the tag.
+EXTENT_TAGS = ("AlongDistance", "ToObject", "Symmetric", "TwoSides", "ToNext", "AllExtent")
+
+
+def extract_feature_distances(bulk: bytes):
+    """Recover feature extent expressions (e.g. extrude distances).
+
+    Serialised as [value-expression][extent-tag]. Returns a list of
+    {"expression", "tag", "offset"} in stream order.
+    """
+    results = []
+    for tag in EXTENT_TAGS:
+        anchor = tag.encode("utf-16-le")
+        s = 0
+        while True:
+            j = bulk.find(anchor, s)
+            if j == -1:
+                break
+            s = j + 1
+            win = list(iter_utf16_strings(bulk, max(0, j - 160), j + 8))
+            before = [v for o, v in win if o < j - 4]  # exclude the tag string itself
+            expr = before[-1] if before else None
+            if expr is not None:
+                results.append({"expression": expr, "tag": tag, "offset": j})
+    results.sort(key=lambda r: r["offset"])
+    return results
+
+
 REGION_MARKERS = [
     b"AssetSettings", b"ComponentsRoot", b"ComponentInstancesRoot",
     b"SketchesRoot", b"BodiesRoot", b"WorkingModelPlaceholderRoot",

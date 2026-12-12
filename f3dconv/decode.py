@@ -4,7 +4,7 @@ import struct, math
 
 from . import container as C
 from . import neutron as N
-from .ir import DesignIR, UserParameter, Sketch, SketchPoint, CM_TO_MM
+from .ir import DesignIR, UserParameter, Sketch, SketchPoint, FeatureExtent, CM_TO_MM
 
 
 def _component_name(bulk: bytes) -> str:
@@ -87,12 +87,23 @@ def decode_f3d(path: str) -> DesignIR:
     ir.catalog = cat
     ir.body_count = cat.get("Body", 0)
 
-    # parameters
+    # parameters (names + ids), enriched with recovered expressions
+    user_exprs = N.extract_user_parameters(bulk)
+    dim_exprs = N.extract_dimension_expressions(bulk)
     params, _ = N.find_parameter_table(bulk)
     if params:
         for p in params:
             is_user = not (p.name[:1] == "d" and p.name[1:].isdigit())
-            ir.parameters.append(UserParameter(name=p.name, entity_id=p.entity_id, is_user=is_user))
+            up = UserParameter(name=p.name, entity_id=p.entity_id, is_user=is_user)
+            info = user_exprs.get(p.name) or dim_exprs.get(p.name)
+            if info:
+                up.expression = info["expression"]
+            ir.parameters.append(up)
+
+    # feature extents (extrude distances etc.) with their expressions
+    for r in N.extract_feature_distances(bulk):
+        ir.extents.append(FeatureExtent(tag=r["tag"], expression=r["expression"],
+                                        offset=r["offset"]))
 
     # feature census / timeline types
     census, _raw = N.parse_feature_census(bulk)

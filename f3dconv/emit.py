@@ -13,6 +13,26 @@ from __future__ import annotations
 from .ir import DesignIR
 
 
+def _ordered_params(params):
+    """Order user parameters so a parameter is defined after the ones its
+    expression references (simple dependency sort; falls back to input order)."""
+    names = {p.name for p in params}
+    remaining = list(params)
+    ordered = []
+    placed = set()
+    guard = 0
+    while remaining and guard < len(params) * len(params) + 10:
+        guard += 1
+        p = remaining.pop(0)
+        deps = {n for n in names if n != p.name and p.expression and n in p.expression}
+        if deps <= placed:
+            ordered.append(p); placed.add(p.name)
+        else:
+            remaining.append(p)
+    ordered.extend(remaining)  # any cycle: append as-is
+    return ordered
+
+
 def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
                    session_factory=None) -> dict:
     import solidcraft as sc
@@ -20,15 +40,15 @@ def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
     report = {"parameters_added": 0, "sketches_drawn": 0, "segments": 0, "warnings": []}
 
     with session_factory() as d:
-        # 1) user parameters (values not yet decoded from the Neutron schema)
-        for p in ir.user_parameters:
+        # 1) user parameters with their recovered expressions. Add in an order
+        #    that satisfies dependencies (params referenced by others first).
+        for p in _ordered_params(ir.user_parameters):
+            expr = p.expression if p.expression else "1 mm"
             try:
                 d.cmd.parameters.add(
-                    name=p.name,
-                    expression=(f"{p.value_mm} mm" if p.value_mm is not None else "1 mm"),
-                    comment=("recovered from F3D"
-                             if p.value_mm is not None
-                             else "name recovered from F3D; value pending schema decode"),
+                    name=p.name, expression=expr,
+                    comment="recovered from F3D" if p.expression else
+                            "name recovered; expression not decoded",
                 )
                 report["parameters_added"] += 1
             except Exception as e:  # noqa: BLE001

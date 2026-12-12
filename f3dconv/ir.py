@@ -30,6 +30,13 @@ class Sketch:
 
 
 @dataclass
+class FeatureExtent:
+    tag: str                 # e.g. AlongDistance
+    expression: str          # e.g. "led_spacer_length / 2"
+    offset: int = 0
+
+
+@dataclass
 class DesignIR:
     source: str
     doc_type: str = ""
@@ -41,6 +48,7 @@ class DesignIR:
     catalog: dict[str, int] = field(default_factory=dict)   # type -> entity count
     body_count: int = 0
     sketches: list[Sketch] = field(default_factory=list)
+    extents: list[FeatureExtent] = field(default_factory=list)
     brep_files: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -54,7 +62,9 @@ class DesignIR:
     def coverage(self) -> dict:
         return {
             "parameters_total": len(self.parameters),
+            "parameters_with_expression": sum(1 for p in self.parameters if p.expression),
             "user_parameters": len(self.user_parameters),
+            "feature_extents": len(self.extents),
             "feature_census": self.feature_census,
             "catalog_types": len(self.catalog),
             "bodies": self.body_count,

@@ -100,10 +100,29 @@ repeat count:
     [u16 0]                        # flags
 ```
 
-The parameter's **value / expression** lives in the referenced parameter
-entity (versioned `"430"`-style records) — locating and decoding those values
-is not yet complete. Sample file: 76 parameters, 4 named user parameters
-(`clip_width`, `led_spacer_length`, `led_end_caps_length`, `led_total_length`).
+The parameter table above only holds `name -> entity_id`. The **expressions**
+are stored in two places and are now fully recovered:
+
+* **Named user parameters** serialise (in the BodiesRoot region) as the ordered
+  UTF-16 run `[expression]["User Parameter"][unit][name]`, e.g.
+  `["140 mm"]["User Parameter"]["mm"]["led_total_length"]`. Dependent
+  expressions are kept verbatim:
+  `led_spacer_length = led_total_length - ( clip_width * 2 + led_end_caps_length * 2 )`.
+* **Auto dimension parameters** `d1..dN` are sketch/feature dimensions,
+  serialised as `[expression][display name][...][unit][param dN]`, e.g.
+  `["13 mm"]["Linear Dimension-2"] ... ["mm"]["d1"]`.
+
+Sample file: **76/76 parameters recovered with expressions**; 4 named user
+parameters. Decoded by `neutron.extract_user_parameters` and
+`neutron.extract_dimension_expressions`.
+
+### 5b. Feature extents (extrude distances etc.)
+
+A feature's extent serialises as `[value-expression][extent-tag]`, e.g.
+`["led_spacer_length / 2"]["AlongDistance"]`. `neutron.extract_feature_distances`
+recovers these; sample file yields 7 extrude distances including parametric
+ones (`led_spacer_length / 2`, `led_end_caps_length`) and literals
+(`-1.5 mm`, `-7.00 mm`, …).
 
 ### 6. Feature census (timeline type histogram)
 
@@ -133,9 +152,11 @@ decode exactly. The converter currently recovers the merged vertex cloud.
 | container, manifests, thumbnail, brep blob list | **complete** |
 | Neutron framing + type catalog + entity index | **complete** |
 | parameter names (auto + user) | **complete** |
+| **parameter values & expressions (all 76)** | **complete** |
+| **feature extents / extrude distances (expressions)** | **complete** |
 | feature census / timeline types + counts | **complete** |
 | unit systems, component name | **complete** |
 | sketch vertices (point cloud, mm) | partial (no per-sketch grouping / curve typing) |
-| parameter values & expressions | not yet (entity-schema dependent) |
-| faithful feature replay (exact curves, extrude refs, topology naming) | frontier |
+| faithful curve typing (line/arc/circle) & closed profiles | frontier (positional Geometry schema) |
+| faithful feature replay (extrude refs, topology naming) | frontier |
 | ASM B-rep solids | out of scope (proprietary kernel) |
