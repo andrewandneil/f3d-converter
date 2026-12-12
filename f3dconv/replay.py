@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 
 from . import profiles as PR
+from . import facerefs as FREF
 from . import fusion as F
 from . import sketchdb as SD
 from .sketch_emit import SketchEmitter
@@ -345,6 +346,140 @@ class Replay:
         self.param_renames = []     # (solidcraft param, Fusion name)
         self.fusion_sketches = set()  # sketch ids drawn from Fusion's entities
         self.emitters = {}            # sketch id -> SketchEmitter (id maps)
+        self._ix = None
+        self._faceidx = None
+
+    # -- Fusion face / edge references ----------------------------------------
+    def _refs_index(self):
+        if self._ix is None:
+            import zipfile
+            from .container import open_f3d
+            from .features import Index
+            bulk = open_f3d(self.D.path).design.bulk
+            self._ix = Index(bulk)
+            # the design's own cache blob: the one its records name first
+            smb = [n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(self.D.path).namelist()
+                   if n.endswith(".smb")]
+            own = min(smb, key=lambda n: bulk.find(n.encode("utf-16le")) % (len(bulk) + 1),
+                      default=None)
+            self._faceidx = FREF.FaceIndex(self.D.path, own)
+        return self._ix, self._faceidx
+
+    def bind_tags(self):
+        """Cached tools of extrudes past the marker (or otherwise unbound),
+        found by the tag their faces carry."""
+        from .features import component_lists
+        try:
+            ix, fi = self._refs_index()
+        except Exception:  # noqa: BLE001
+            return
+        if not fi.tools:
+            return
+        byrec = {f.rec: f for f in self.D.features if f.rec}
+        lists = component_lists(ix)
+        if not lists:
+            return
+        ids = max(lists, key=lambda x: sum(1 for i in x[1] if i in byrec))[1]
+        order = [byrec[i] for i in ids if i in byrec and byrec[i].kind == "extrude"]
+        known = {}
+        for f in order:
+            t = FREF.feature_tags(ix, f.rec)
+            if len(t) == 1:
+                known[f.eid] = next(iter(t))
+        tags = FREF.assign_tags([f.eid for f in order], known, fi.tools)
+        bound = []
+        for f in order:
+            if f.eid in self.tool_bodies or f.eid in self.tool_of or f.eid not in tags:
+                continue
+            got = fi.tools.get(tags[f.eid])
+            if not got:
+                continue
+            tools = [b for b, _ in got]
+            prof = next((p for _, p in reversed(got) if p is not None), None)
+            self.tool_bodies[f.eid] = tools
+            self.tool_of[f.eid] = F.ToolEntry(tools[0], prof, None)
+            bound.append(f.name)
+        if bound:
+            self.rep["tag_bound"] = bound
+
+    def _recipes(self, f, under=None, skip=()):
+        """Fusion's recipes for a feature's picked geometry: those under one
+        input (`under`), or all of the feature's except under `skip`."""
+        if not f.rec:
+            return []
+        try:
+            ix, _ = self._refs_index()
+            if under:
+                return FREF.input_recipes(ix, under)
+            return FREF.feature_recipes(ix, f.rec, skip=skip)
+        except Exception:  # noqa: BLE001
+            return []
+
+    @staticmethod
+    def _face_point(fc):
+        """A point well inside a planar face, and its normal."""
+        if fc.surface is None or fc.surface.kind != "plane" or not fc.loops:
+            return None
+        nn = unit(fc.surface.normal)
+        if fc.reversed:
+            nn = mul(nn, -1)
+        o = fc.loops[0][0][0].start
+        fr = Frame(o, *_plane_axes(nn))
+        ip = _interior_point(_face_loops_2d(fc, fr.to2, 32))
+        return None if ip is None else (fr.to3(ip), nn)
+
+    def _ref_face(self, group):
+        """(point, normal) on the model face a recipe group names: a point
+        inside Fusion's snapshot of that face, preferring one that lies on
+        the model as it is now."""
+        _, fi = self._refs_index()
+        cands = [p for p in (self._face_point(fc) for fc in fi.faces(group)) if p]
+        if not cands:
+            return None
+        for p in cands:
+            if self._on_model(p[0]):
+                return p
+        return cands[0]
+
+    def _ref_edge(self, rc):
+        """A point on the edge an edge recipe names (where its first two
+        faces meet), and the two faces' normals."""
+        _, fi = self._refs_index()
+        if len(rc.groups) < 2:
+            return None
+        fa, fb = fi.faces(rc.groups[0]), fi.faces(rc.groups[1])
+        for a in fa:
+            if a.surface is None or a.surface.kind != "plane":
+                continue
+            n, dd = F.face_plane(a)
+            for b in fb:
+                for lp in b.loops:
+                    for e, _ in lp:
+                        pts = _edge_world_pts(e, 8)
+                        if all(abs(dot(n, p) - dd) < 1e-4 for p in pts):
+                            mid = pts[len(pts) // 2] if len(pts) > 2 else \
+                                mul(add(pts[0], pts[-1]), 0.5)
+                            na = self._face_point(a)
+                            nb = self._face_point(b) if b.surface.kind == "plane" else None
+                            return mid, na and na[1], nb and nb[1]
+        # the snapshots do not meet (taken in another state): the model edge
+        # lying in both faces' planes
+        pa = next((F.face_plane(a) for a in fa if a.surface and a.surface.kind == "plane"), None)
+        pb = next((F.face_plane(b) for b in fb if b.surface and b.surface.kind == "plane"), None)
+        if pa is None or pb is None or abs(abs(dot(pa[0], pb[0])) - 1) < 1e-6:
+            return None
+        hits, pairs = [], set()
+        for body in self.bodies():
+            for e in self.edges(body):
+                pts = [tuple(e[k]) for k in ("start", "mid", "end")]
+                if all(abs(dot(pl[0], q) - pl[1]) < 1e-4 for pl in (pa, pb) for q in pts):
+                    hits.append(tuple(e["mid"]))
+                    pairs.add(frozenset(_strip_index(x).split("#[")[0]
+                                        for x in _split_top(_strip_index(e["name"]))))
+        # one edge, perhaps split into pieces by later features
+        if not hits or len(pairs) != 1:
+            return None
+        return hits, pa[0], pb[0]
 
     # -- final geometry ------------------------------------------------------
     def _final_geometry(self):
@@ -755,6 +890,27 @@ class Replay:
 
     # -- extrude ---------------------------------------------------------------
     def extrude(self, f):
+        if f.spec is not None and f.name in self.rep.get("tag_bound", []):
+            # tools found by tag: if they do not fit the sketch as it is now,
+            # build as with nothing cached
+            why = []
+            try:
+                ok = self._extrude_spec(f, why)
+            except Exception as e:  # noqa: BLE001
+                ok, why = False, [str(e)[:120]]
+            if not ok:
+                self.tool_bodies.pop(f.eid, None)
+                self.tool_of.pop(f.eid, None)
+                self.rep["tag_bound"].remove(f.name)
+                if self._extrude_spec(f, []):
+                    self.rep["warnings"].append(f"{f.name}: Fusion's cached tool did not fit "
+                                                f"({'; '.join(why)[:100]}); built without it")
+                    return
+                self.rep["warnings"].append(f"{f.name}: not built ({'; '.join(why)[:120]})")
+                return
+            if f.spec.operation == "cut":
+                self._fix_empty_cut(f)
+            return
         if f.spec is not None and getattr(self, "seq_bound", False):
             why = []
             if self._extrude_spec(f, why):
@@ -902,6 +1058,10 @@ class Replay:
         if sv is None:
             sv = 1 if dot(sp.direction, fr.n) >= 0 else -1
             sv *= 1 if (val or 0) >= 0 else -1
+            if sp.operation == "cut":
+                # Fusion's cuts run into the material, against the sketch
+                # normal (so every cached cut does); checked once built
+                sv = -sv
         kw = {"sketch": self.sketch_name[sid], "profiles": profs, "name": f.name}
         if sp.extent == "distance":
             if val is None:
@@ -925,7 +1085,17 @@ class Replay:
             if far is not None:
                 kw["to"] = list(far[0])
             else:
-                kw["to_next"] = True
+                # nothing cached: the face Fusion's reference names
+                ref = None
+                for rc in self._recipes(f, skip={sp.from_ref} if sp.from_ref else ()):
+                    if rc.kind == "face":
+                        ref = self._ref_face(rc.groups[0])
+                        if ref:
+                            break
+                if ref:
+                    kw["to"] = list(ref[0])
+                else:
+                    kw["to_next"] = True
             off = f.params.get("Side1Offset")
             if off and abs(_num(off)) > 1e-12:
                 kw["to_offset"] = off
@@ -936,8 +1106,19 @@ class Replay:
                 off = f"-({off})"
             kw["start_offset"] = off
         elif sp.start == "entity":
-            why.append("starts from an entity")
-            return False
+            ref = None
+            for rc in self._recipes(f, under=sp.from_ref):
+                if rc.kind == "face":
+                    ref = self._ref_face(rc.groups[0])
+                    if ref:
+                        break
+            if not ref:
+                why.append("starts from an entity: its face was not found")
+                return False
+            kw["from_"] = list(ref[0])
+            off = f.params.get("ProfileOffset")
+            if off and abs(_num(off)) > 1e-12:
+                kw["start_offset"] = off
         if sp.operation == "new":
             kw["operation"] = "new"
             if f.creates:
@@ -978,14 +1159,43 @@ class Replay:
             # cached profile face instead
             idx = self._region_indices(f, sid, fr, profs) if "are bounded" in str(e) else None
             seeds = None if idx else self._cached_seeds(f, sid, fr)
+            if not idx and not seeds and f.state is None:
+                # past the marker, sketch edited since: the regions inside
+                # the profile Fusion last cached
+                seeds = self._cached_seeds(f, sid, fr, loose=True)
             if not seeds and not idx:
                 raise
             kw["profiles"] = idx or [{"point": p} for p in seeds]
             self.d.cmd.solid.extrude(**kw)
             self.rep["warnings"].append(f"{f.name}: regions picked by Fusion's cached profile "
                                         f"({str(e)[:90]})")
+        if sp.operation == "cut" and not tools and f.state is None:
+            self._fix_empty_cut(f)
         self.rep["features"].append(f.name)
         return True
+
+    def _fix_empty_cut(self, f):
+        """A cut built with nothing cached to show its side that takes no
+        material is turned the other way (Fusion refuses a cut that misses)."""
+        try:
+            w = self.d.cmd.timeline.inspect(feature=f.name).get("warning") or ""
+            if "removes no material" not in w:
+                return
+            ext = self.d.cmd.timeline.inspect(feature=f.name)["definition"].get("extent", {})
+            cur = ext.get("direction", "positive")
+            other = {"positive": "negative", "negative": "positive"}.get(cur)
+            if other is None:
+                return
+            self.d.cmd.timeline.edit(feature=f.name, set={"extent": {"direction": other}})
+            w2 = self.d.cmd.timeline.inspect(feature=f.name).get("warning") or ""
+            if "removes no material" in w2:
+                self.d.cmd.timeline.edit(feature=f.name, set={"extent": {"direction": cur}})
+                self.rep["warnings"].append(f"{f.name}: the cut removes no material either way")
+            else:
+                self.rep["warnings"].append(f"{f.name}: cut turned to the side it removes "
+                                            "material on (nothing cached shows its side)")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _spec_sketch(self, f):
         """The sketch an extrude's profile lies in: of the decoded ids, the
@@ -1133,12 +1343,20 @@ class Replay:
                 f"({want:.2f} mm2) re-found only approximately ({got:.2f} mm2)")
         return seeds
 
-    def _cached_seeds(self, f, sid, fr):
+    def _cached_seeds(self, f, sid, fr, loose=False):
         t = self.tool_of.get(f.eid)
         if t is None or t.profile is None:
             return None
         faces = [_Face2(_face_loops_2d(fc, fr.to2, 128)) for fc in t.profile.faces]
-        return self._profile_seeds(self.sketch_name[sid], faces)
+        self.loose_area = None
+        seeds = self._profile_seeds(self.sketch_name[sid], faces, loose=loose)
+        if seeds and loose and self.loose_area:
+            got, want = self.loose_area
+            if abs(got - want) > max(2e-3 * want, 2e-3):
+                self.rep["warnings"].append(
+                    f"{f.name}: the sketch changed after Fusion cached this feature; the "
+                    f"profiles inside its cached profile ({want:.2f} mm2) make {got:.2f} mm2")
+        return seeds
 
     def _tool_far(self, f, sid, tools, sv):
         """(point on the far face, length) of Fusion's cached tool: the
@@ -1202,6 +1420,8 @@ class Replay:
         tool starts on that face: of its two caps across the extrude, the
         one lying on the model. If neither does here, the face is drawn in a
         sketch of its own and that is extruded, so the feature stays."""
+        if not tools and expr:
+            return self._extrude_ref_face(f, expr)
         if not tools or not expr:
             return False
         v = unit(f.spec.direction)
@@ -1236,6 +1456,32 @@ class Replay:
         kw = {"faces": picks, "distance": _mag(expr), "name": f.name,
               "operation": f.spec.operation}
         self.d.cmd.solid.extrude(**kw)
+        self.rep["features"].append(f.name)
+        return True
+
+    def _extrude_ref_face(self, f, expr):
+        """A face extrude with nothing cached: the face Fusion's reference
+        names. Fusion's direction is the face's outward normal; a negative
+        distance runs into the body."""
+        sp = f.spec
+        ref = None
+        for rc in self._recipes(f, under=sp.from_ref) if sp.from_ref else []:
+            if rc.kind == "face":
+                ref = self._ref_face(rc.groups[0])
+                if ref:
+                    break
+        if not ref:
+            return False
+        val = _num(expr)
+        out = dot(unit(sp.direction), ref[1]) >= 0
+        pos = (val >= 0) == out
+        if sp.operation == "cut":
+            pos = False          # into the body
+        self.d.cmd.solid.extrude(faces=[list(ref[0])], distance=_mag(expr),
+                                 direction="positive" if pos else "negative",
+                                 name=f.name, operation=sp.operation)
+        if sp.operation == "cut":
+            self._fix_empty_cut(f)
         self.rep["features"].append(f.name)
         return True
 
@@ -1422,6 +1668,8 @@ class Replay:
                 picks.append(list(m0))
                 flips.append(hit)
         if not picks:
+            if self._chamfer_refs(f):
+                return
             self.rep["warnings"].append(f"{f.name}: no edges matched")
             return
         kw = {"edges": picks, "name": f.name}
@@ -1435,6 +1683,52 @@ class Replay:
         self.d.cmd.solid.chamfer(**kw)
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q] for q in picks]
+
+    def _chamfer_refs(self, f):
+        """Chamfer the edges Fusion's edge recipes name. Fusion's first
+        distance runs along the recipe's first face; SolidCraft's along the
+        face that faces up most unless flipped."""
+        picks, flips = [], []
+        for rc in self._recipes(f):
+            if rc.kind != "edge":
+                continue
+            hit = self._ref_edge(rc)
+            if hit is None:
+                continue
+            mid, na, nb = hit
+            for q in (mid if isinstance(mid, list) else [mid]):
+                picks.append([round(c, 9) for c in q])
+            if na and nb:
+                flips.append(na[2] < nb[2] - 1e-9)
+        if not picks:
+            return False
+        kw = {"edges": picks, "name": f.name, "tangent_chain": False}
+        if "Distance" in f.params:
+            kw["distance"] = _mag(f.params["Distance"])
+        else:
+            kw["distance"] = _mag(f.params["Distance 1"])
+            kw["distance2"] = _mag(f.params["Distance 2"])
+            # Fusion's first face is the recipe's first; try that way round
+            # first, then the other (one flip serves every edge)
+            first = bool(flips) and sum(flips) * 2 > len(flips)
+            for flip in (first, not first):
+                kw["flip"] = flip
+                try:
+                    self.d.cmd.solid.chamfer(**kw)
+                    break
+                except Exception:  # noqa: BLE001
+                    if flip != first:
+                        raise
+            if flip != first or (flips and any(flips) and not all(flips)):
+                self.rep["warnings"].append(f"{f.name}: distances set the other way round "
+                                            "from the recipe's first face")
+            self.rep["features"].append(f.name)
+            self.rep.setdefault("edges", {})[f.name] = picks
+            return True
+        self.d.cmd.solid.chamfer(**kw)
+        self.rep["features"].append(f.name)
+        self.rep.setdefault("edges", {})[f.name] = picks
+        return True
 
     def _plane_in_model(self, m, off, body):
         for x in self.faces(body):
@@ -1617,6 +1911,7 @@ class Replay:
     # -- driver ------------------------------------------------------------------
     def run(self):
         self.bind_cache()
+        self.bind_tags()
         if self.D.component:
             # the timeline builds in a component of the root, as in Fusion
             try:

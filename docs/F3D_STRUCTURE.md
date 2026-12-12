@@ -236,8 +236,12 @@ with a fixed header:
      01
      u8  start       0 profile plane · 1 offset (ProfileOffset) · 2 from entity
      3 bytes
-     f64 × 3         extrude direction, unit vector, world space
+     f64 × 3         the profile sketch's normal, unit vector, world space
 ```
+
+The vector is the sketch normal, not the side the extrude runs to: every
+cached cut runs against it, and new-body/join features go either way with
+no difference in the header. The side comes from the cached tool body.
 
 The operation codes are Fusion's API `FeatureOperations` enum plus one.
 Join, cut and new body are confirmed by geometry; intersect is inferred.
@@ -271,6 +275,38 @@ Join, cut and new body are confirmed by geometry; intersect is inferred.
   placements that name a component.
 - **Inserted designs.** These are linked designs. Their timeline is not
   in this file, only their components, placements and final bodies.
+
+### Face and edge references (recipes)
+
+An input that picks model geometry (a start face, a to-object face, the
+face of a face extrude, chamfer edges) is a class-268 record, reached from
+the feature through class 307 (or 393 → 307 for chamfer edge sets). It
+holds a class-452 **recipe**:
+
+```
+21   u32 1 · u32 3 · u32 n groups
+     n × { u32 k, k × { [u32 len][ascii name] · u32 0 · u32 1 · u64 tag } }
+     [u32 len] "bounded_face_recipe_data" | "edge_recipe_data"
+```
+
+- **Tags.** Fusion gives every feature a tag from one counter, in creation
+  order. Each ASM face it makes carries a `generic_tag_attrib_def`
+  attribute: `(local name, tag)` pairs, more than one when several features
+  shaped the face. A recipe group is exactly such a set.
+- **Face recipe.** The face, then the faces bounding it.
+- **Edge recipe.** The two faces meeting at the edge, then the faces at its
+  ends.
+- **Snapshots.** For each face a feature references, the design's
+  per-feature cache blob keeps a one-face body tagged the same way. So a
+  face recipe resolves to geometry: the snapshot whose tags equal its first
+  group.
+- **Which feature owns a tag.** A new-body or join feature names its tag in
+  its class-279 body record (the u64 before the closing
+  `00 01 00 00 00`). Cuts make no body record. Their tags lie between their
+  neighbours' in creation order: the component's own feature list (class
+  456).
+- **Tool bodies.** The cache's tool bodies are tagged too. That finds the
+  tool of a feature past the marker, which the state order cannot.
 
 ### Body records
 
@@ -573,7 +609,7 @@ record is then an appearance id, not a name.
 | feature markers, ordinals, ASM states | understood |
 | extrude header (operation, extent, direction, start) | understood |
 | profile picks and the region tree | understood (stored regions can be stale) |
-| fillet/chamfer edge references, to-object targets | not decoded (resolved from cached geometry instead) |
+| face and edge references (recipes), face tags | understood |
 | sweep, offset faces, components, snapshots, inserted designs | located, not decoded |
 | ASM SAB | planes, cylinders, cones, spheres, tori, lines, arcs, ellipses, exact B-splines |
 | timeline order and marker | understood (class-410 list) |
