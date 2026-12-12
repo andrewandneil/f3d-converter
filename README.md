@@ -18,8 +18,15 @@ STEP. It replays Fusion's timeline from the F3D alone, with the same:
   one- and two-distance chamfers, mirrors, work planes)
 - **geometry**, checked against Fusion's own STEP exports
 
-This is a clean-room reverse-engineering project. The decoded format is
-documented in [`docs/FORMAT.md`](docs/FORMAT.md).
+This is a clean-room reverse-engineering project. No Autodesk code, SDK, API
+or documentation was used: the format was worked out only by pulling `.f3d`
+files apart and comparing what they hold against STEP exports of the same
+designs.
+
+- [`docs/F3D_STRUCTURE.md`](docs/F3D_STRUCTURE.md) gives a top-down map of
+  the file's structure, from the ZIP down to single records.
+- [`docs/FORMAT.md`](docs/FORMAT.md) is the research log of how each part was
+  decoded and verified.
 
 ## Status
 
@@ -99,7 +106,8 @@ f3dconv/
   cli.py          command line
   emit.py, decode.py, reconstruct.py, ir.py, geometry.py
                   the earlier STEP-guided emitter (`convert --legacy`)
-docs/FORMAT.md    the reverse-engineered .f3d / Neutron specification
+docs/F3D_STRUCTURE.md  map of the .f3d structure
+docs/FORMAT.md    the reverse-engineering log / detailed specification
 tests/            pytest suite (needs SolidCraft and the private
                   sample .f3d files in samples/, which are not included)
 ```

@@ -1,8 +1,10 @@
 # The Autodesk Fusion `.f3d` format (reverse-engineered)
 
 This document records what this project has reverse-engineered about how Fusion
-stores a parametric design in a `.f3d` file. It is derived purely from
-inspecting sample files; nothing here comes from Autodesk documentation or SDKs.
+stores a parametric design in a `.f3d` file. It is clean-room work, derived
+purely from inspecting sample files and comparing them with STEP exports of the
+same designs. No Autodesk code, SDK, API or documentation was used. A top-down
+summary is in [`F3D_STRUCTURE.md`](F3D_STRUCTURE.md).
 
 ## 1. Container
 
