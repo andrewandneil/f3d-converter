@@ -321,11 +321,65 @@ cylinder by construction and the exported STEP re-imports with **zero geometry
 warnings** (an earlier chord-and-trim shortcut left one edge ~3×10⁻⁵ mm off the
 cylinder).
 
-**Still open for full replay:** mapping each feature's **profile-curve ids** and
-**edge ids** to concrete geometry *directly from the F3D* (a SolidCraft region
-seed point / edge pick), and the **mirror** planes. The timeline *structure,
-order and parameters* are decoded; the geometry above was assembled with the
-STEP export as the assembly guide, not yet bound from the F3D references alone.
+The STEP-guided assembly above is superseded by the timeline replay (section 8);
+it remains as `f3dconv convert --legacy`.
+
+## 8. Timeline replay from the F3D alone (`f3dconv/fusion.py`, `replay.py`)
+
+### 8a. Feature records
+Each feature is marked `[u32 len][UTF-16 kind]` (Extrude, Fillet, Chamfer, Mirror,
+WorkPlane, Sketch). With `s` = end of the kind string:
+
+| offset | meaning |
+|---|---|
+| `s` u32 | ordinal: the N in Fusion's default name (Extrude**3**) |
+| `s+19` = 0x01, `s+20` u64 | entity id |
+| `s+31` i32 | ASM history state; −1 for sketches and work planes |
+
+**Timeline order = ascending state**, not stream order. Each sketch sits just
+before its first consumer, and a work plane after the last feature whose entity
+id is lower than its own. Parameters in a span are `[value][tag]` string pairs:
+AlongDistance, Distance, Distance 1/2 (two-distance chamfer), Radius,
+Side1Offset, ProfileOffset. A body record is `guid, "D_N", …, "PrismMaterial-…",
+<body name>`; its owner is the feature whose span holds it. The SketchesRoot
+list is `[u32 n][n × (0x01, u64 id, 0x0000)]`.
+
+### 8b. B-rep files are ASM SAB (`f3dconv/sab.py`)
+`BREP.*.smb` and `.smbh` begin "ASM BinaryFile8". Tags: 0x04 long, 0x06 double,
+0x07 str8, 0x0C ref, 0x0D/0x0E ident, 0x11 end, 0x13 position, 0x14 vector,
+0x15 enum. Ref index = record index, and units are cm (scale ×10; the header
+double is **not** the unit). Entity fields follow the 3 common ones (attrib, id,
+history) in standard ACIS order.
+
+* `.smbh`: the final bodies, then the ASM history stream.
+* `.smb`: a per-feature cache in **reverse state order**. Each extrude has its
+  tool solid, then its profile face (world coordinates), then optionally the
+  sketch's full region set in sketch-local coordinates. Each mirror has an
+  input snapshot (Timestamp attrib). Referenced faces come last.
+
+### 8c. Binding references to geometry
+* **Sketch:** the region set gives every curve (lines, arcs, circles). Its frame
+  is found by matching vertex and arc-centre key points against the world
+  profile.
+* **Extrude:**
+  * The tool solid's extent along the normal gives the direction, the
+    start-from face and the distance.
+  * The profile picks the regions.
+  * The participant GUIDs name the target bodies.
+  * The operation is new body when the feature creates one, otherwise cut or
+    join by a point-in-body probe.
+* **Chamfer and fillet:** a candidate edge is kept when its bevel plane (or
+  cone, for circular edges) or fillet cylinder is a face of the **final** body
+  and the probe points fall inside that face's outline.
+* **Mirror:** the plane whose reflection of the snapshot bbox equals a final
+  body bbox.
+
+Results:
+
+* `cob_led_assembly`: 23 timeline items. All 5 bodies match the STEP export in
+  name, face count and volume, and the boolean difference is empty.
+* `panasonic-ju-455-lever`: 5 items, including a two-distance chamfer. The
+  volume matches and the boolean difference is empty.
 
 ## What is fully vs partially recovered
 
@@ -333,19 +387,11 @@ STEP export as the assembly guide, not yet bound from the F3D references alone.
 |---|---|
 | container, manifests, thumbnail, brep blob list | **complete** |
 | Neutron framing + type catalog + entity index | **complete** |
-| parameter names (auto + user) | **complete** |
-| **parameter values & expressions (all 76)** | **complete** |
-| **feature extents / extrude distances (expressions)** | **complete** |
-| feature census / timeline types + counts | **complete** |
-| unit systems, component name | **complete** |
-| **sketch line geometry on XY (STEP-validated)** | **complete** for this part |
-| **real vs construction line separation (per-curve flag)** | **complete** |
-| sketch owning-sketch back-reference | **complete** |
-| **body segmentation from parameter algebra (5 Z segments)** | **complete** |
-| **feature timeline: order, types, numeric params, sketch refs** | **complete** |
-| **1:1 reconstruction: all 5 bodies (wire exact, rest ≤0.11% of STEP)** | **complete** |
-| **End Piece Wire cavity rebuilt (stacked sections + bore + chamfer)** | **complete** |
-| feature references bound to geometry *from the F3D alone* (profile/edge picks) | frontier |
-| sketch arcs / circles decoded from F3D (to close loops without STEP) | frontier |
-| fillet/chamfer/mirror feature replay bound from F3D references | frontier |
-| ASM B-rep solids | out of scope (proprietary kernel) |
+| parameter names, values, expressions | **complete** |
+| feature records: kind, default name, state order, params | **complete** |
+| body names and creating feature | **complete** |
+| SAB B-rep reader (finals + per-feature cache) | **complete** for planes, cylinders, cones, lines, arcs |
+| sketches with arcs and circles, on their real faces | **complete** |
+| extrude / fillet / chamfer / mirror / work plane replay from F3D refs | **complete** for both samples |
+| sketch constraints and dimensions | frontier (sketches are placed unconstrained) |
+| splines, revolve, sweep, loft, shell, patterns | not yet seen in samples |
