@@ -197,11 +197,18 @@ the marker string:
 | `s+19` = `01`, `s+20` | `u64` reference to the feature's result entity |
 | `s+31` | `i32` ASM history state, or −1; but if byte `s+30` is `01`, an extra `u64` reference sits at `s+31` and the state is at `s+41` |
 
-- **Timeline order.** Features that have an ASM state are in timeline order
-  by state. Sketches and work planes have −1; they go before their first
-  consumer.
-- **Suppressed features.** Any other feature with no state was not
-  computed: it is suppressed (or after the timeline marker).
+- **Timeline order.** The root component's class-450 record owns a
+  class-410 record that lists the timeline items in order:
+  `00 00 01 [u64 owner] 00 00 [u32 n]`, then n × `01 [u64 item] 00 00`.
+  The items are the features' primary records. (Each component's own
+  list, class 456, holds the same items in creation order.) The computed
+  features' ASM states rise along the timeline list, which confirms it.
+- **The timeline marker.** No marker index was found. It sits after the
+  last computed item: the uncomputed features after it are past the
+  marker. Fusion inserts new features at the marker, so features made
+  later can sit before older, uncomputed ones.
+- **Suppressed features.** An uncomputed feature (other than a sketch or
+  plane) *before* the marker is suppressed.
 - **Sketch ids.** The sketch a sketch feature owns is among the feature
   record's references. The sketch id an extrude's pick names can be wrong
   in edited designs; the plane of the cached profile face settles it.
@@ -243,6 +250,27 @@ Join, cut and new body are confirmed by geometry; intersect is inferred.
 - This is the reliable way to find which features belong to which
   component, and to find a pick when the feature's own input list does not
   show it directly.
+
+### Components and occurrences
+
+| class | holds |
+|---|---|
+| 397 | a component; its name at payload offset 593 (`[u32 n][UTF-16]`) |
+| 450 | a component's history; refers to its feature list (class 456) |
+| 309 | an occurrence: refers to the component it places |
+| 403 | an occurrence path's **world** placement: the path's occurrences (in no set order) and a 4×4 row-major matrix, cm |
+| 405 → 345 | a component's final bodies: 345 names the `BREP.<GUID>.smbh` blob (UTF-16 GUID) |
+
+- **Which component a timeline builds in.** It is the component whose
+  class-450 record refers to the feature list that holds the timeline's
+  features.
+- **Hierarchy.** An occurrence path lists its ancestors unordered. A
+  shorter path of its own puts an ancestor higher up.
+- **Configurations.** A design with configurations holds every variant's
+  components ("Name (variant)"). Only the active one's occurrences have
+  placements that name a component.
+- **Inserted designs.** These are linked designs. Their timeline is not
+  in this file, only their components, placements and final bodies.
 
 ### Body records
 
@@ -326,6 +354,20 @@ past the attribute's `u64`:
 - The **construction** flag is the `u32` just before the byte pattern
   `01 00 00 00 00 01`.
 
+**Text.** A sketch text entity carries `textex_tag` and `txt_tag_base`
+attributes. Its fields are:
+
+- `[u32 n][UTF-16 font]`, then `00` and the height as an f64 in cm. This
+  is the font size, not the cap height;
+- `[u32 n][UTF-16 text]`;
+- a `u32 400` (the weight) and 5 bytes;
+- a 4×4 placement, row-major, cm. Its x and y columns are the text's
+  baseline and up directions; a negative determinant means mirrored. Its
+  translation is the frame's corner.
+
+A constraint-like record ties the text to its frame: the text, its 4
+construction lines and the frame's centre point.
+
 **Splines.** A third curve class (its header has a NaN secondary value)
 is a B-spline. Its data record holds:
 
@@ -368,7 +410,7 @@ curves by this value.
 | 0x800 | equal | 2 lines or 2 arcs |
 | 0x1000 | midpoint | point + line |
 | 0x2 / 0x200 | collinear / symmetry (unverified) | |
-| 0x2000 | seen with 6–7 point operands; meaning unknown | |
+| 0x2000 | regular polygon | its corners in order, then its centre |
 
 Each mapping except the unverified ones was checked against the decoded
 geometry.
@@ -410,6 +452,10 @@ entry = u32 3, u64 crv_primary_id, u64 split partner id,
   body per entry (section 7).
 - Each profile's **sub-profiles** are the sketch's elementary regions
   that make it up.
+- **Loop order.** A loop's curves are not always stored in chain order.
+  Chain them by where they meet.
+- **Sub-profiles.** These do not always add up to their profile, so check
+  them before using them.
 - **Stale regions.** The tree is stored when the feature is made. If the
   sketch is edited later, a loop can name curves that no longer exist, or
   a new curve can cut a stored region. Fusion then re-identifies the
@@ -529,4 +575,7 @@ record is then an appearance id, not a name.
 | profile picks and the region tree | understood (stored regions can be stale) |
 | fillet/chamfer edge references, to-object targets | not decoded (resolved from cached geometry instead) |
 | sweep, offset faces, components, snapshots, inserted designs | located, not decoded |
-| ASM SAB | planes, cylinders, cones, tori, lines, arcs, ellipses, exact B-splines |
+| ASM SAB | planes, cylinders, cones, spheres, tori, lines, arcs, ellipses, exact B-splines |
+| timeline order and marker | understood (class-410 list) |
+| components, occurrences, placements, inserted designs | understood |
+| sketch text | understood |
