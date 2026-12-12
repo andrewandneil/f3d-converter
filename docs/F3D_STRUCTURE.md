@@ -195,11 +195,16 @@ the marker string:
 |---|---|
 | `s` | `u32` ordinal: the N in the default name (Extrude**N**) |
 | `s+19` = `01`, `s+20` | `u64` reference to the feature's result entity |
-| `s+31` | `i32` ASM history state, or −1 |
+| `s+31` | `i32` ASM history state, or −1; but if byte `s+30` is `01`, an extra `u64` reference sits at `s+31` and the state is at `s+41` |
 
 - **Timeline order.** Features that have an ASM state are in timeline order
   by state. Sketches and work planes have −1; they go before their first
   consumer.
+- **Suppressed features.** Any other feature with no state was not
+  computed: it is suppressed (or after the timeline marker).
+- **Sketch ids.** The sketch a sketch feature owns is among the feature
+  record's references. The sketch id an extrude's pick names can be wrong
+  in edited designs; the plane of the cached profile face settles it.
 - **Feature inputs.** Before the marker, the primary record lists the
   feature's inputs as a reference list. These are wrapper records pointing
   at:
@@ -301,7 +306,7 @@ past the attribute's `u64`:
 |---|---|
 | line | start(3), delta(3), unit direction(3), … |
 | arc / circle | centre(3), normal (0,0,±1), x-dir(3), radius, start angle, sweep (sweep = 2π for a circle) |
-| ellipse | centre(3), major dir(3), minor dir(3), major radius, minor radius, 0; then start angle and sweep at `T+96` |
+| ellipse | centre(3), major dir(3), minor dir(3), major radius, minor radius, 0; then start and end angle at `T+88` (from the major axis; equal mod 2π for a full ellipse) |
 
 **Telling the kinds apart.** The shape of the vectors decides it:
 
@@ -312,7 +317,8 @@ past the attribute's `u64`:
 **Point references** start at `T+96`, or after the angles for an ellipse:
 
 - a line has end, start;
-- an arc has centre, end, start.
+- an arc, and an elliptical arc, has centre, end, start;
+- a full ellipse has only its centre.
 
 **Flags:**
 
@@ -320,8 +326,19 @@ past the attribute's `u64`:
 - The **construction** flag is the `u32` just before the byte pattern
   `01 00 00 00 00 01`.
 
-**Not decoded yet:** one more curve class, likely splines, whose header has
-a NaN secondary value and whose data record holds a control-point list.
+**Splines.** A third curve class (its header has a NaN secondary value)
+is a B-spline. Its data record holds:
+
+```
+[u32 degree] [f64 1e-9]
+3 arrays, each [u32 n][u32 n][u32 8] then n entries:
+    knots            n doubles (the full clamped vector)
+    weights          n doubles (n = 0: not rational)
+    control points   n × (x, y, z) doubles, sketch-local cm
+```
+
+The point references (start, end) lead the payload. The spline's end
+points are ordinary sketch points that other curves share.
 
 ### Curve identity
 
@@ -376,25 +393,28 @@ A feature's profile input is a **pick record** that holds:
 - a GUID.
 
 A separate **profile record** refers back to the pick and lists the picked
-regions:
+regions as a tree:
 
 ```
 19  00 00 01 [u64 pick id] 00 00
-    2 blocks of:
-        [u32 profiles]
-          profile: [u32 loops]
-            loop:  [u32 curves]
-                   curves × 40 bytes:
-                       u32 3, u64 crv_primary_id, u64 split partner id,
-                       u8 0, u8 reversed, 3 bytes, u32, u32, u64 0, u32 0
-                   u8 outer (1 = outer loop, 0 = hole)
+    [u32 n]  n × profile:
+        loops
+        [u32 nsub]  nsub × (loops)        the elementary regions inside it
+loops = [u32 nloops]  nloops × loop
+loop  = [u32 nc]  nc × entry,  u8 outer (1 = outer loop, 0 = hole)
+entry = u32 3, u64 crv_primary_id, u64 split partner id,
+        u32 reversed, u32, u32, u64 0                     (40 bytes)
 ```
 
-- **Block 1** is the selection.
-- **Block 2** is usually empty; its meaning is not yet known.
-- **Stale curve ids.** If the sketch was edited after the feature was made,
-  a loop can name curves that no longer exist. Fusion then re-identifies
-  the profile from the remaining geometry, and a reader must do the same.
+- The **top level** lists the selected profiles. The cache holds one tool
+  body per entry (section 7).
+- Each profile's **sub-profiles** are the sketch's elementary regions
+  that make it up.
+- **Stale regions.** The tree is stored when the feature is made. If the
+  sketch is edited later, a loop can name curves that no longer exist, or
+  a new curve can cut a stored region. Fusion then re-identifies the
+  profile from the current geometry. A reader must do the same: the
+  cached profile face (section 7) is what Fusion actually extruded.
 
 ---
 
@@ -452,10 +472,33 @@ each entity is a tagged field list:
 | file | contents |
 |---|---|
 | `.smbh` | the component's final bodies, then the ASM history stream |
-| `.smb` | a per-feature cache in **reverse timeline order**: for each extrude, its tool solid, its profile face (world coords) and optionally the sketch's region set; mirror input snapshots; referenced faces last |
+| `.smb` | a per-feature cache in **reverse timeline order**: for each extrude, its tool solid(s), its profile face (world coords) and optionally the sketch's region set; mirror input snapshots; referenced faces last |
+
+- **Tools per profile.** Older files hold one tool solid per extrude. Newer
+  ones hold one per selected profile (top level of the profile tree). A
+  face extrude (no sketch profile) has one tool and no profile face.
+- **Which side.** The extrude header's direction vector does not say
+  which way an extrude went (two extrudes with the same vector and
+  positive distances can go opposite ways). The tool solid does: it lies
+  on one side of the start plane.
+- **Splines** are `intcurve-curve` entities with an `exact_int_cur`
+  sub-type: `nubs` or `nurbs`, the degree, a closure enum, the number of
+  distinct knots, then (knot, multiplicity) pairs. An end knot's
+  multiplicity is the degree, so the clamped vector repeats it once more.
+  Control points (x, y, z, and a weight for `nurbs`) follow.
+- **Shared sub-types.** A sub-type block can be `{ ref n }`: it stands for
+  the n-th earlier `{ … }` block in the file that is not itself a ref.
+- **Tori** (`torus-surface`): centre, axis, major radius, minor radius.
+- **Face tags.** Final faces carry a `generic_tag_attrib_def` whose numbers
+  group the faces each feature made (all rounds of one fillet share one).
 
 Body records in the recipe carry no geometry. A STEP export names bodies
 after their component.
+
+**Default body names.** A body the user never renamed has no name string
+anywhere in the file. Fusion calls it `Body<N>`, counting the bodies made
+so far in its component. The string that follows the material in a body
+record is then an appearance id, not a name.
 
 ---
 
@@ -480,10 +523,10 @@ after their component.
 | container, streams, record framing | understood |
 | parameters and expressions | understood |
 | sketch points, lines, arcs, circles, ellipses; constraints; dimensions | understood |
-| splines | located, not decoded |
+| splines, elliptical arcs | understood |
 | feature markers, ordinals, ASM states | understood |
 | extrude header (operation, extent, direction, start) | understood |
-| profile picks | understood; block 2 unknown |
+| profile picks and the region tree | understood (stored regions can be stale) |
 | fillet/chamfer edge references, to-object targets | not decoded (resolved from cached geometry instead) |
 | sweep, offset faces, components, snapshots, inserted designs | located, not decoded |
-| ASM SAB | planes, cylinders, cones, lines, arcs |
+| ASM SAB | planes, cylinders, cones, tori, lines, arcs, ellipses, exact B-splines |
