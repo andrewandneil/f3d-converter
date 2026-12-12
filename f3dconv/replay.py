@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 
+from . import profiles as PR
 from . import fusion as F
 from . import sketchdb as SD
 from .sketch_emit import SketchEmitter
@@ -683,9 +684,11 @@ class Replay:
         self.d.cmd.sketch.solve()
         self.rep["sketches"].append({"name": name, "lines": nlines, "arcs": narcs})
 
-    def _profile_seeds(self, sketch, prof2):
+    def _profile_seeds(self, sketch, prof2, loose=False, as_index=False):
         """Seeds for the SolidCraft profiles that together make Fusion's
-        profile: every profile inside it, when their areas add up to it."""
+        profile: every profile inside it, when their areas add up to it.
+        loose: if none add up, every profile inside it (self.loose_area
+        then holds the area they make and the area wanted)."""
         try:
             ins = self.d.cmd.sketch.inspect(sketch=sketch)
         except Exception:  # noqa: BLE001
@@ -727,7 +730,7 @@ class Replay:
                     continue
                 ip = tuple(c)
             if ip is not None and inside(ip):
-                cands.append((list(ip), area))
+                cands.append((pr["index"] if as_index else list(ip), area))
         # the profiles whose areas add up to Fusion's: the largest are kept,
         # the rest searched (a bent region's centroid can sit in another)
         tol = max(2e-3 * want, 2e-3)
@@ -743,6 +746,9 @@ class Replay:
             if err <= tol and (best is None or err < best[0] - 1e-9):
                 best = (err, mask)
         if best is None:
+            if loose and cands:
+                self.loose_area = (sum(a for _, a in cands), want)
+                return [p for p, _ in cands]
             return None
         picked = [p for p, _ in fixed] + [free[i][0] for i in range(k) if best[1] >> i & 1]
         return picked or None
@@ -828,7 +834,7 @@ class Replay:
         self.d.cmd.solid.extrude(**kw)
         self.rep["features"].append(f.name)
 
-    def _spec_profiles(self, f, sid):
+    def _spec_profiles(self, f, sid, regions=True):
         """Fusion's selected regions as SolidCraft curve loops, or None when
         a curve they name is gone from the sketch (edited since)."""
         em = self.emitters.get(sid)
@@ -838,7 +844,7 @@ class Replay:
         by_pid = {getattr(c, "pid", None): c for c in fsk.curves.values()}
         out = []
         for top in f.spec.profiles:
-            for rg in (top.regions or [top]):
+            for rg in ((top.regions if regions else None) or [top]):
                 loops = []
                 for lp in rg.loops:
                     ids = []
@@ -871,8 +877,11 @@ class Replay:
             why.append(f"sketch {sid} not built")
             return False
         fr = self.sketch_frame[sid]
-        profs = self._spec_profiles(f, sid)
-        if profs is None:
+        # with nothing cached to check them against, only the selected
+        # profiles' own boundaries (their stored sub-regions do not always
+        # add up to them)
+        profs = self._spec_profiles(f, sid, regions=bool(tools))
+        if profs is None and tools:
             seeds = self._cached_seeds(f, sid, fr)
             if not seeds:
                 why.append("profile curves missing, cached profile not matched")
@@ -880,7 +889,12 @@ class Replay:
             profs = [{"point": p} for p in seeds]
             self.rep["warnings"].append(f"{f.name}: profile names edited curves; "
                                         "picked by Fusion's cached profile")
-        if profs and "loops" in profs[0]:
+        if profs is None and not tools:
+            profs = self._region_seeds(f, sid)
+            if not profs:
+                why.append("profile curves missing and nothing cached")
+                return False
+        if profs and isinstance(profs[0], dict) and "loops" in profs[0]:
             seeds = self._check_loops(f, sid, fr, profs)
             if seeds:
                 profs = [{"point": p} for p in seeds]
@@ -947,6 +961,18 @@ class Replay:
         except Exception as e:  # noqa: BLE001
             if "point" in str(profs[0]) or "profile" not in str(e):
                 raise
+            if not tools:
+                # nothing cached (the feature is past the marker): the
+                # regions Fusion stored, drawn from the sketch as it is now
+                idx = self._region_seeds(f, sid)
+                if not idx:
+                    raise
+                kw["profiles"] = idx
+                self.d.cmd.solid.extrude(**kw)
+                self.rep["warnings"].append(f"{f.name}: stored regions re-found in the "
+                                            f"edited sketch ({str(e)[:80]})")
+                self.rep["features"].append(f.name)
+                return True
             # Fusion's stored regions no longer cut this sketch the way it
             # draws now, or name more than one profile: pick by Fusion's
             # cached profile face instead
@@ -1072,6 +1098,39 @@ class Replay:
             self.rep["warnings"].append(
                 f"{f.name}: Fusion's stored regions add up to {got:.3f} mm2, its "
                 f"profile is {want:.3f} mm2; picked by the cached profile")
+        return seeds
+
+    def _region_seeds(self, f, sid):
+        """Seeds for the SolidCraft profiles that fill the regions Fusion
+        stored, drawn from the sketch's curves as they are now (as Fusion
+        re-finds a profile after the sketch is edited)."""
+        fsk = (self.D.sketches or {}).get(sid)
+        em = self.emitters.get(sid)
+        if fsk is None or em is None:
+            return None
+        by_pid = {getattr(c, "pid", None): c for c in fsk.curves.values()}
+        faces, seen = [], []
+        for top in f.spec.profiles:
+            pp = PR.profile_polys(top, by_pid)
+            if pp is None:
+                return None
+            fc = _Face2([[tuple(em.xy(q)) for q in poly] for poly, _ in pp])
+            # the same region selected twice counts once
+            key = (round(_polys_area(fc), 3), tuple(round(v, 2) for v in fc[0][0]))
+            if any(abs(key[0] - k[0]) < 1e-3 and _pip(fc[0][0], g) or k == key
+                   for k, g in seen):
+                continue
+            seen.append((key, fc))
+            faces.append(fc)
+        if not faces:
+            return None
+        self.loose_area = None
+        seeds = self._profile_seeds(self.sketch_name[sid], faces, loose=True, as_index=True)
+        if seeds and self.loose_area:
+            got, want = self.loose_area
+            self.rep["warnings"].append(
+                f"{f.name}: the sketch changed after this feature; its stored regions "
+                f"({want:.2f} mm2) re-found only approximately ({got:.2f} mm2)")
         return seeds
 
     def _cached_seeds(self, f, sid, fr):

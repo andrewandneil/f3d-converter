@@ -101,6 +101,14 @@ def _curve_pts(c, n=24):
         sw = c.sweep
         k = max(8, int(2 * n * abs(sw) / (2 * math.pi)) + 1)
         return [ellipse_point(c, c.a0 + sw * i / k) for i in range(k + 1)]
+    if c.kind == "spline":
+        from types import SimpleNamespace
+        from .fusion import bspline_point
+        c3 = SimpleNamespace(degree=c.degree, knots=c.knots, weights=c.weights,
+                             poles=[(x, y, 0.0) for x, y in c.poles])
+        u0, u1 = c.knots[c.degree], c.knots[len(c.poles)]
+        k = max(16, n * 2)
+        return [tuple(bspline_point(c3, u0 + (u1 - u0) * i / k)[:2]) for i in range(k + 1)]
     return None
 
 
@@ -123,6 +131,12 @@ def loop_polygon(loop: Loop, by_pid: dict, n=24):
     if not curves or any(c is None for c in curves):
         return None
     m = len(curves)
+    if m > 2 and not all(_meets(curves[i], curves[(i + 1) % m]) for i in range(m)):
+        # not stored in chain order: chain them by where they meet
+        order = _chain(curves)
+        if order is not None:
+            loop = Loop([loop.curves[i] for i in order], loop.outer)
+            curves = [curves[i] for i in order]
     if m == 1:
         pts = _curve_pts(curves[0], n * 2)
         return pts[:-1] if pts else None
@@ -169,6 +183,63 @@ def loop_polygon(loop: Loop, by_pid: dict, n=24):
         poly.append(p0)
         poly.extend(seg[1:-1])
     return poly
+
+
+def _on_curve(c, p, tol=1e-3):
+    if c.kind == "line":
+        (x1, y1), (x2, y2) = c.p0, c.p1
+        dx, dy = x2 - x1, y2 - y1
+        L2 = dx * dx + dy * dy
+        if L2 == 0:
+            return False
+        t = ((p[0] - x1) * dx + (p[1] - y1) * dy) / L2
+        return -tol / math.sqrt(L2) <= t <= 1 + tol / math.sqrt(L2) and \
+            abs((p[0] - x1) * dy - (p[1] - y1) * dx) / math.sqrt(L2) < tol
+    if c.kind in ("arc", "circle"):
+        if abs(math.dist(p, c.c) - c.radius) > tol:
+            return False
+        if c.kind == "circle":
+            return True
+        pts = _curve_pts(c, 96)
+        return min(math.dist(p, q) for q in pts) < max(tol, c.radius * abs(c.sweep) / 96)
+    pts = _curve_pts(c, 96)
+    return bool(pts) and min(math.dist(p, q) for q in pts) < 0.05
+
+
+def _meets(a, b, tol=1e-3):
+    """Whether two loop curves touch: a shared end, or a crossing on both."""
+    ea = _ends(a)
+    eb = _ends(b)
+    if any(math.dist(p, q) < tol for p in ea for q in eb):
+        return True
+    return any(_on_curve(a, x) and _on_curve(b, x) for x in _intersect(a, b))
+
+
+def _ends(c):
+    if c.kind == "circle":
+        return []
+    pts = _curve_pts(c, 8)
+    return [pts[0], pts[-1]] if pts else []
+
+
+def _chain(curves):
+    """An order of the curves in which each meets the next (a closed cycle),
+    or None."""
+    m = len(curves)
+    if m > 12:
+        return None
+    adj = [[j for j in range(m) if j != i and _meets(curves[i], curves[j])] for i in range(m)]
+
+    def walk(path, seen):
+        if len(path) == m:
+            return path if path[0] in adj[path[-1]] else None
+        for j in adj[path[-1]]:
+            if j not in seen:
+                r = walk(path + [j], seen | {j})
+                if r:
+                    return r
+        return None
+    return walk([0], {0})
 
 
 def _intersect(a, b):
