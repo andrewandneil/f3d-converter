@@ -125,6 +125,26 @@ def _arc_eval(e):
     return e.start, at((t0 + t1) / 2), e.end, c.point, r, False
 
 
+def _seg_dist3(p, a, b):
+    ab = sub(b, a)
+    L = dot(ab, ab)
+    t = 0.0 if L < 1e-18 else max(0.0, min(1.0, dot(sub(p, a), ab) / L))
+    return norm(sub(p, add(a, mul(ab, t))))
+
+
+def _arc_mid(pts):
+    """The point halfway along a polyline, by length."""
+    if len(pts) < 2:
+        return pts[0]
+    segs = [norm(sub(pts[i + 1], pts[i])) for i in range(len(pts) - 1)]
+    half = sum(segs) / 2
+    for i, d in enumerate(segs):
+        if half <= d and d > 0:
+            return add(pts[i], mul(sub(pts[i + 1], pts[i]), half / d))
+        half -= d
+    return pts[-1]
+
+
 def _face_loops_2d(face, to2, n=24):
     polys = []
     for lp in face.loops:
@@ -448,20 +468,25 @@ class Replay:
         if len(rc.groups) < 2:
             return None
         fa, fb = fi.faces(rc.groups[0]), fi.faces(rc.groups[1])
-        for a in fa:
-            if a.surface is None or a.surface.kind != "plane":
-                continue
-            n, dd = F.face_plane(a)
-            for b in fb:
-                for lp in b.loops:
-                    for e, _ in lp:
-                        pts = _edge_world_pts(e, 8)
-                        if all(abs(dot(n, p) - dd) < 1e-4 for p in pts):
-                            mid = pts[len(pts) // 2] if len(pts) > 2 else \
-                                mul(add(pts[0], pts[-1]), 0.5)
-                            na = self._face_point(a)
-                            nb = self._face_point(b) if b.surface.kind == "plane" else None
-                            return mid, na and na[1], nb and nb[1]
+        # an edge of one face's snapshot lying in the other's plane (either
+        # face may be the planar one)
+        for pl_faces, other, swap in ((fa, fb, False), (fb, fa, True)):
+            for a in pl_faces:
+                if a.surface is None or a.surface.kind != "plane":
+                    continue
+                n, dd = F.face_plane(a)
+                for b in other:
+                    for lp in b.loops:
+                        for e, _ in lp:
+                            pts = _edge_world_pts(e, 8)
+                            if all(abs(dot(n, p) - dd) < 1e-4 for p in pts):
+                                mid = self._edge_pieces(_edge_world_pts(e, 128)) or \
+                                    _arc_mid(pts)
+                                na = self._face_point(a)
+                                nb = self._face_point(b) if b.surface and \
+                                    b.surface.kind == "plane" else None
+                                na, nb = na and na[1], nb and nb[1]
+                                return (mid, nb, na) if swap else (mid, na, nb)
         # the snapshots do not meet (taken in another state): the model edge
         # lying in both faces' planes
         pa = next((F.face_plane(a) for a in fa if a.surface and a.surface.kind == "plane"), None)
@@ -1684,22 +1709,48 @@ class Replay:
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q] for q in picks]
 
-    def _chamfer_refs(self, f):
-        """Chamfer the edges Fusion's edge recipes name. Fusion's first
-        distance runs along the recipe's first face; SolidCraft's along the
-        face that faces up most unless flipped."""
-        picks, flips = [], []
+    def _edge_pieces(self, poly, tol=0.02):
+        """Midpoints of the model edges lying along a Fusion edge (sampled
+        as `poly`): SolidCraft may split one Fusion edge into several."""
+        def dist(p):
+            return min(_seg_dist3(p, poly[i], poly[i + 1]) for i in range(len(poly) - 1))
+        out = []
+        for body in self.bodies():
+            try:
+                edges = self.edges(body)
+            except Exception:  # noqa: BLE001
+                continue
+            for e in edges:
+                if all(dist(tuple(e[k])) < tol for k in ("start", "mid", "end")):
+                    out.append(tuple(e["mid"]))
+        return out or None
+
+    def _recipe_edges(self, f):
+        """[(point, first face faces up less)] on the edges Fusion's edge
+        recipes name (an edge split by later features: every piece)."""
+        out = []
         for rc in self._recipes(f):
             if rc.kind != "edge":
                 continue
             hit = self._ref_edge(rc)
             if hit is None:
+                self.rep["warnings"].append(f"{f.name}: edge {rc.groups[:2]} not found")
                 continue
             mid, na, nb = hit
+            fl = (na[2] < nb[2] - 1e-9) if na and nb else None
             for q in (mid if isinstance(mid, list) else [mid]):
-                picks.append([round(c, 9) for c in q])
-            if na and nb:
-                flips.append(na[2] < nb[2] - 1e-9)
+                out.append(([round(c, 9) for c in q], fl))
+        return out
+
+    def _chamfer_refs(self, f):
+        """Chamfer the edges Fusion's edge recipes name. Fusion's first
+        distance runs along the recipe's first face; SolidCraft's along the
+        face that faces up most unless flipped."""
+        picks, flips = [], []
+        for q, fl in self._recipe_edges(f):
+            picks.append(q)
+            if fl is not None:
+                flips.append(fl)
         if not picks:
             return False
         kw = {"edges": picks, "name": f.name, "tangent_chain": False}
@@ -1771,6 +1822,13 @@ class Replay:
         for q in self._round_edges(r):
             if all(norm(sub(q, x)) > 1e-6 for x in picks):
                 picks.append(q)
+        if not picks:
+            # nothing in the final B-rep shows it: the edges Fusion's
+            # recipes name
+            picks = [q for q, _ in self._recipe_edges(f)]
+            if picks:
+                self.rep["warnings"].append(f"{f.name}: edges taken from Fusion's edge "
+                                            "references (no trace in the final B-rep)")
         if not picks:
             self.rep["warnings"].append(f"{f.name}: no edges matched")
             return
