@@ -110,3 +110,23 @@ def test_rebuilt_sketches(path, dofs, params):
             assert name in got
             if expr is not None:
                 assert got[name] == expr
+
+
+def test_dimension_text_positions(cob):
+    # Fusion's label sits between the two dimensioned points (x) of d49
+    dm = [d for d in cob.sketches[2025].dimensions if d.id == 2265][0]
+    assert dm.text_at == pytest.approx((-4.3, -1.7422), abs=1e-3)
+
+
+def test_face_projection_survives_upstream_edit():
+    """Sketch5 projects a whole face loop: editing Sketch1's d2 must not lose it."""
+    from f3dconv import replay
+    out_dir = os.path.join(HERE, "..", "build", "test-out")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.abspath(os.path.join(out_dir, "edit_cob.sc"))
+    rep = replay.build(COB, out)
+    assert {s["name"]: s["faces_linked"] for s in rep["sketches"]}["Sketch5"] == 1
+    with sc.session() as d:
+        d.cmd.doc.open(path=out)
+        r = d.cmd.parameters.change(name="d2", expression="0.9 mm")
+        assert not r.get("errors")

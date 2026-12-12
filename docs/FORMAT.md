@@ -426,7 +426,7 @@ arc/circle 359/368), so records are recognised by structure. References are
 * **Dimension**: an operand list, often led by a null ref. Linear: 2 points,
   aligned distance. Diameter: 1 circle. Angular: 2 lines. The value text is a
   UTF-16 string holding Fusion's expression (`( 15 / 2 ) * 1 mm`), then the
-  text position. Its parameter is the entity `id + 1` in the parameter table
+  label position: 2 doubles, sketch-local cm. Its parameter is the entity `id + 1` in the parameter table
   (`d1`, `d2`, ...).
 * **Feature parameters** (`d32 = AlongDistance` of Extrude1, `d15/d16` =
   Distance 1/2 of the lever chamfer): the last reference to the parameter id
@@ -438,9 +438,13 @@ arc/circle 359/368), so records are recognised by structure. References are
 * Each sketch is made on its real face, or else on Fusion's plane.
 * Points are shared between curves exactly as in Fusion, and the Fusion
   origin point is SolidCraft's `origin`.
-* Projected curves and points become **linked projections** of the model edges
-  and vertices under them (`sketch.project`, `projection_link`). Where the edge
-  under a projection is not Fusion's, they are fixed geometry instead.
+* Projected curves and points become **linked projections**. Whole faces are
+  projected first: the pick is just inside each projected curve, and a face is
+  accepted only if every curve it yields is one of Fusion's projected curves.
+  A face link survives upstream topology changes that break single-edge links.
+  Any curves left over are projected one edge at a time, then vertices. Where
+  the edge under a projection is not Fusion's, they are fixed geometry
+  instead.
 * Constraints are applied as decoded. Horizontal and vertical are mapped
   through the frame.
 * Dimensions are driven by Fusion's expression text. Parameters are renamed to
@@ -452,7 +456,9 @@ Results:
 
 * Every sketch in both samples rebuilds with Fusion's exact coordinates.
 * All are dof 0 except cob Sketch1, which has dof 1: a construction line end
-  with only horizontal, 7 mm and 45 deg on it.
+  with only horizontal, 7 mm and 45 deg on it. Fusion has nothing more on that
+  point either: the class-395 records are point-to-curve adjacency lists, and
+  point 659's list holds only its own line.
 * The geometry still matches the STEP.
 
 ## What is fully vs partially recovered

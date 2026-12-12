@@ -95,6 +95,7 @@ class Dimension:
     text: str
     param: int | None
     orient: int = 0
+    text_at: tuple | None = None  # label position, sketch-local mm
 
 
 @dataclass
@@ -274,6 +275,7 @@ def parse_dimension(eid, r, kind):
     ids, slots, q = lst
     # the value text: the first length-prefixed UTF-16 string after the operands
     text = None
+    text_at = None
     for m in re.finditer(rb"[\x01-\x40]\x00\x00\x00(?:[\x20-\x7e]\x00){1,64}", r[q:]):
         n = _u32(r, q + m.start())
         s = r[q + m.start() + 4:q + m.start() + 4 + 2 * n]
@@ -282,6 +284,9 @@ def parse_dimension(eid, r, kind):
         except UnicodeDecodeError:
             continue
         if any(ch.isdigit() for ch in text):
+            e = q + m.start() + 4 + 2 * n
+            if e + 16 <= len(r):
+                text_at = (_d(r, e) * 10, _d(r, e + 8) * 10)
             break
         text = None
     # its parameter: the CommonData ref right after the 0x40 marker near the end
@@ -290,7 +295,8 @@ def parse_dimension(eid, r, kind):
     if k > 0:
         param = _u64(r, k + 9)
     return Dimension(eid, kind, [i for i in ids if i], text or "", param,
-                     orient=slots[0] if slots and ids and ids[0] == 0 else 0)
+                     orient=slots[0] if slots and ids and ids[0] == 0 else 0,
+                     text_at=text_at)
 
 
 def load_sketches(bulk: bytes, sketch_ids) -> dict:

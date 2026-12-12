@@ -63,7 +63,10 @@ class SketchEmitter:
                 self.pt[p.id] = "origin"
         cmd = self.d.cmd.sketch
         order = sorted(sk.curves.values(), key=lambda c: c.id)
+        self._project_faces([c for c in order if c.projected])
         for c in order:
+            if c.id in self.cv:
+                continue
             if c.projected and self._project_curve(c):
                 continue
             try:
@@ -211,6 +214,111 @@ class SketchEmitter:
         self.linked += 1
         return True
 
+    # whole faces: one link per face loop survives upstream topology changes
+    # better than one link per edge
+    def _fusion_curve_2d(self, c):
+        """(kind, data) of a Fusion curve in SolidCraft sketch coordinates."""
+        if c.kind == "line":
+            if c.start is None or c.end is None:
+                return None
+            return ("line", (self.xy(self.sk.points[c.start].xy),
+                             self.xy(self.sk.points[c.end].xy)))
+        ctr = self.xy(c.c)
+        ends = [self.xy(self.sk.points[i].xy) for i in (c.start, c.end)
+                if i is not None] if c.kind == "arc" else []
+        return (c.kind, (ctr, c.radius, ends))
+
+    @staticmethod
+    def _same(info, want, tol=1e-6):
+        kind, data = want
+        t = info.get("type")
+        if kind == "line":
+            if t != "line":
+                return False
+            a, b = info["start_at"], info["end_at"]
+            p, q = data
+            return (math.dist(a, p) < tol and math.dist(b, q) < tol) or \
+                (math.dist(a, q) < tol and math.dist(b, p) < tol)
+        if t not in ("arc", "circle") or (t == "circle") != (kind == "circle"):
+            return False
+        ctr, r, ends = data
+        if math.dist(info["center_at"], ctr) > tol or abs(info.get("radius", -1) - r) > tol:
+            return False
+        got = [info[k] for k in ("start_at", "end_at") if info.get(k)]
+        return all(any(math.dist(g, e) < tol for g in got) for e in ends)
+
+    def _project_faces(self, projected):
+        if len(projected) < 2:
+            return
+        wants = {c.id: self._fusion_curve_2d(c) for c in projected}
+        wants = {k: v for k, v in wants.items() if v is not None}
+        tried = set()
+        for c in projected:
+            if c.id in self.cv or c.id not in wants:
+                continue
+            for pick in self._face_picks(c):
+                key = tuple(round(v, 4) for v in pick)
+                if key in tried:
+                    continue
+                tried.add(key)
+                if self._try_face(pick, wants):
+                    break
+
+    def _face_picks(self, c):
+        """Points just either side of a projected curve, on the sketch plane."""
+        eps = 0.01
+        if c.kind == "line":
+            a, b = self.sk.points[c.start].xy, self.sk.points[c.end].xy
+            m = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            L = math.dist(a, b) or 1.0
+            nx, ny = -(b[1] - a[1]) / L, (b[0] - a[0]) / L
+            pts = [(m[0] + eps * nx, m[1] + eps * ny), (m[0] - eps * nx, m[1] - eps * ny)]
+        else:
+            t = c.a0 + (c.sweep / 2 if c.kind == "arc" else math.pi / 3)
+            p = S.arc_point(c, t)
+            ux, uy = (p[0] - c.c[0]) / c.radius, (p[1] - c.c[1]) / c.radius
+            pts = [(p[0] - eps * ux, p[1] - eps * uy), (p[0] + eps * ux, p[1] + eps * uy)]
+        return [S.to_world(self.sk, q) for q in pts]
+
+    def _try_face(self, pick, wants):
+        r = self._project({"face": [round(v, 9) for v in pick]})
+        if r is None:
+            return False
+        made = r.get("created") or {}
+        cids = made.get("curves", [])
+        infos = {x["id"]: x for x in self.d.cmd.sketch.inspect(sketch=self.name)["curves"]
+                 if x["id"] in cids}
+        match = {}
+        for cid in cids:
+            fid = next((f for f, w in wants.items() if f not in self.cv
+                        and f not in match.values() and self._same(infos[cid], w)), None)
+            if fid is None:
+                self._undo_projection(r)
+                return False
+            match[cid] = fid
+        if not match:
+            self._undo_projection(r)
+            return False
+        for cid, fid in match.items():
+            c = self.sk.curves[fid]
+            info = infos[cid]
+            self.cv[fid] = cid
+            self.fixed.add(cid)
+            ends = [(info.get(k), info.get(k + "_at")) for k in ("start", "end", "center")
+                    if info.get(k)]
+            for pid in (c.start, c.end, c.center):
+                if pid is None or pid in self.pt:
+                    continue
+                xy = self.xy(self.sk.points[pid].xy) if pid in self.sk.points else None
+                hit = next((e for e, at in ends if xy and at and math.dist(at, xy) < 1e-6), None)
+                if hit:
+                    self.pt[pid] = hit
+                    self.fixed.add(hit)
+            self.fixed.update(f"{cid}.{k}" for k in ("start", "end", "center"))
+        self.linked += len(match)
+        self.faces_linked = getattr(self, "faces_linked", 0) + 1
+        return True
+
     def _project_point(self, p):
         r = self._project({"vertex": [round(v, 9) for v in S.to_world(self.sk, p.xy)]})
         if r is None:
@@ -301,6 +409,9 @@ class SketchEmitter:
                 continue
             expr = dm.text or None
             kw = {"entities": ops, "value": expr}
+            if dm.text_at is not None and all(math.isfinite(v) and abs(v) < 1e5
+                                              for v in dm.text_at):
+                kw["text_at"] = self.xy(dm.text_at)
             if dm.kind == "diameter":
                 kw["type"] = "diameter"
             elif dm.kind == "radius":
@@ -357,5 +468,6 @@ class SketchEmitter:
             s = {"status": f"error {e}"}
         return {"name": self.name, "curves": len(self.cv), "points": len(self.pt),
                 "projected_linked": self.linked,
+                "faces_linked": getattr(self, "faces_linked", 0),
                 "constraints": nc, "dimensions": nd, "dof": s.get("dof"),
                 "status": s.get("status"), "warnings": self.warn}
