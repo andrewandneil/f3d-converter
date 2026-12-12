@@ -1484,7 +1484,7 @@ class Replay:
                         tq = dot(q, ax)
                         dist = norm(sub(q, mul(ax, tq)))
                         w = want(rr)
-                        if w and abs(dist - w) < 0.02 * r and t0 - TOL <= tq <= t1 + TOL:
+                        if w and abs(dist - w) < max(5e-3 * r, 1e-3) and t0 - TOL <= tq <= t1 + TOL:
                             picks.append(list(m))
                             break
                     continue
@@ -1503,7 +1503,7 @@ class Replay:
                     rad = norm(sub(q, mul(ax, z)))
                     dist = math.hypot(rad - R, z)
                     w = want(rm)
-                    if w and abs(dist - w) < 0.02 * rm:
+                    if w and abs(dist - w) < max(5e-3 * rm, 1e-3):
                         picks.append(list(m))
                         break
         return picks
