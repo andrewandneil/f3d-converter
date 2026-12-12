@@ -624,12 +624,18 @@ class SketchEmitter:
                 kw["type"] = "angle"
             else:
                 kw["type"] = self._linear_type(dm)
+            if dm.driven:
+                kw["driven"] = True      # a reference dimension, as in Fusion
+                kw.pop("value", None)    # it measures; it sets nothing
             try:
                 r = cmd.dimension(**kw)
             except Exception as e:  # noqa: BLE001
                 try:
                     r = cmd.dimension(**kw, if_redundant="driven")
-                    self.warn.append(f"dimension {dm.id}: placed as driven ({str(e)[:80]})")
+                    self.warn.append(f"dimension {dm.id}: driving in Fusion but already "
+                                     "fixed by the other constraints (Fusion accepts a "
+                                     "consistent redundant dimension, SolidCraft does not); "
+                                     f"placed as driven ({str(e)[:60]})")
                 except Exception as e2:  # noqa: BLE001
                     self.warn.append(f"dimension {dm.id} {kw}: {str(e2)[:160]}")
                     continue

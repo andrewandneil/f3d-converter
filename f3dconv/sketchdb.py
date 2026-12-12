@@ -97,6 +97,7 @@ class Dimension:
     param: int | None
     orient: int = 0
     text_at: tuple | None = None  # label position, sketch-local mm
+    driven: bool = False          # a reference dimension (measures, drives nothing)
 
 
 @dataclass
@@ -483,6 +484,28 @@ def parse_dimension(eid, r, kind):
                      text_at=text_at)
 
 
+def _param_driven(R, param) -> bool:
+    """A dimension parameter's class-308 record (its name, expression and
+    'dN'): the u32 six bytes after the expression string is 1 for a driven
+    (reference) dimension."""
+    if not param:
+        return False
+    key = b"\x01" + struct.pack("<Q", param)
+    for x in (param - 1, param + 1, param - 2, param + 2):
+        rs = R.by_id.get(x)
+        if not rs or rs[0][0] != "308":
+            continue
+        r = R.body(x)
+        k = r.find(key) if r else -1
+        if k < 0:
+            continue
+        q = k + 9 + 2
+        n = _u32(r, q)
+        q += 4 + 2 * n + 6
+        return q + 4 <= len(r) and _u32(r, q) == 1
+    return False
+
+
 def load_sketches(bulk: bytes, sketch_ids) -> dict:
     R = Records(bulk)
     out = {}
@@ -610,6 +633,7 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
                 kind = "linear"
             d = parse_dimension(i, r, kind)
             if d:
+                d.driven = _param_driven(R, d.param)
                 sk.dimensions.append(d)
         out[sid] = sk
     return out

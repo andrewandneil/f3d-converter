@@ -462,6 +462,13 @@ geometry.
   doubles, in sketch-local cm.
 - **Parameter.** The driving parameter is entity `id + 1`. Its name is
   `dN` in the parameter table.
+- **Driven (reference) dimensions.** They have a parameter too. In its
+  class-308 record (expression, display name, `dN`), the u32 six bytes after
+  the expression string is 1 for a driven dimension and 0 for a driving
+  one. Their value text is the measured value (`13.1552174865 mm`).
+- **Redundant driving dimensions.** Fusion keeps a driving dimension that
+  the other constraints already fix, as long as it agrees with them. Nothing
+  in the record marks it.
 
 ### Profile picks (extrude/revolve inputs)
 
