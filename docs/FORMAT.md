@@ -218,9 +218,16 @@ absent from the solid - including a `y = 4` line that overshoots the part to
 `Segment.construction` carries it, so the emitter draws construction lines as
 construction geometry.
 
-**Still open:** arc / circle typing (the STEP has 26 circles - sketch fillets
-and the small holes), and binding the recovered extrude distances to the real
-(non-construction) profile loops to rebuild the solids.
+**Sketch arcs:** none in this model. Every curve record in sketch 199 is a line,
+a point, or a bounding box - there are no centre/radius arc records. The 26
+circles in the STEP come from 3D fillet / chamfer *features* (12 cylindrical
+surfaces) applied after extrusion, not from sketch geometry. The real-line
+profile is 34 vertices with 6 open ends, and those ends fall exactly where the
+3D rounds sit. So the **sketch line layer is complete** for this part.
+
+**Still open:** replaying the 3D feature tree - binding the recovered extrude
+distances to the non-construction profile, then the fillet / chamfer / mirror
+features - to rebuild the five solids.
 
 ## What is fully vs partially recovered
 
@@ -233,7 +240,9 @@ and the small holes), and binding the recovered extrude distances to the real
 | **feature extents / extrude distances (expressions)** | **complete** |
 | feature census / timeline types + counts | **complete** |
 | unit systems, component name | **complete** |
-| sketch vertices (point cloud, mm) | partial (no per-sketch grouping / curve typing) |
-| faithful curve typing (line/arc/circle) & closed profiles | frontier (positional Geometry schema) |
-| faithful feature replay (extrude refs, topology naming) | frontier |
+| **sketch line geometry on XY (STEP-validated)** | **complete** for this part |
+| **real vs construction line separation (per-curve flag)** | **complete** |
+| sketch owning-sketch back-reference | **complete** |
+| sketch arcs / circles | none in this part (rounding is 3D features) |
+| faithful feature replay (extrude refs, fillet/chamfer/mirror) | frontier |
 | ASM B-rep solids | out of scope (proprietary kernel) |
