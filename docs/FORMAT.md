@@ -198,18 +198,19 @@ curves, each naming its two endpoint point-tags; tags run 103..235 in one
 continuous sequence).
 
 **Membership lists** are runs of entity references, each reference `0x01` + `u64`
-id + `0x0000`, stride 11 bytes:
+id + `0x0000`, stride 11 bytes. `@60490` is the five **sketch** ids
+(`199, 1216, 1664, 2025, 5373`). Smaller lists are scattered through the curve
+region (`@72879, @77593, @82647, @116473, @145430`, 5-7 refs each).
 
-| offset | n | meaning |
-|---|---|---|
-| `@60490` | 5 | the five **sketch** ids: `199, 1216, 1664, 2025, 5373` |
-| `@72879, @77593, @79288, @82647, @116473, @145430` | 5-7 | **profile loops** (the closed, extrudable curve sets - i.e. real geometry, not construction) |
-
-The profile-loop ids (303, 317, 394, ...) are in a different id-space than the
-point-tags, so each must be resolved through the curve entity's *own* id, which
-is not exposed by the geometry-level parse yet. Resolving it is the key to (a)
-splitting curves into the five sketches and (b) dropping construction / trimmed
-lines by keeping only curves named in a profile loop.
+Each curve's `EntityGenesis` block also contains several `u64` ids in the
+240-1200 range; a shared id between two blocks does coincide with a shared
+endpoint (e.g. id 347 is the point `(3.15,-3.25)` where two curves meet), so the
+ids carry real connectivity. But resolving the small member-lists against the
+curves did **not** yield clean extrudable loops (ids map to zero, several, or all
+the same curve), so those lists are constraint / dimension groups, not profile
+loops. Splitting the curves into the five sketches and separating construction
+geometry needs the full entity grammar (owner back-references per curve), which
+these heuristics do not recover. This is the main open problem.
 
 ## What is fully vs partially recovered
 
