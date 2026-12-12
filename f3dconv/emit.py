@@ -142,17 +142,24 @@ def _build_wire(d, wire, seg, report):
     cavity meets the bore is drawn as a chord; the later full bore cut trims the
     enclosed sliver, so the section needs no arc."""
     body = None
-    for i, (start_expr, length_expr, loops, seeds) in enumerate(wire.sections):
+    for i, sec in enumerate(wire.sections):
         sk = f"Wire_Section{i + 1}"
         d.cmd.sketch.create(plane="XY", name=sk)
-        for loop in loops:
+        n_pts = 0
+        for loop in sec.get("lines", []):
             d.cmd.sketch.line(points=[list(pt) for pt in loop], closed=True)
+            n_pts += len(loop)
+        arc = sec.get("arc_loop")
+        if arc:
+            n_pts += _draw_arc_loop(d, arc)
+        for cx, cy, r in sec.get("circles", []):
+            d.cmd.sketch.circle.center(center=[cx, cy], radius=r)
         d.cmd.sketch.solve()
         report["sketches_drawn"] += 1
-        report["segments"] += sum(len(l) for l in loops)
+        report["segments"] += n_pts
         res = d.cmd.solid.extrude(
-            sketch=sk, profiles=[{"point": list(pt)} for pt in seeds],
-            start_offset=start_expr, distance=length_expr,
+            sketch=sk, profiles=[{"point": list(pt)} for pt in sec["seeds"]],
+            start_offset=sec["start"], distance=sec["length"],
             direction="positive",
             operation="new" if i == 0 else "join",
             name=f"{seg.name}" if i == 0 else f"{seg.name}:sec{i + 1}")
@@ -161,6 +168,25 @@ def _build_wire(d, wire, seg, report):
         if created:
             body = created[0]
     return body
+
+
+def _draw_arc_loop(d, arc):
+    """Draw a closed region whose boundary is a polyline except one edge, which
+    is a true circular arc (the bore boundary). `arc` has pts, the edge index
+    `after` (pts[after] -> pts[after+1] is the arc), the arc centre and sense."""
+    pts = arc["pts"]
+    ai = arc["after"]
+    n = len(pts)
+    for j in range(n):
+        a = pts[j]
+        b = pts[(j + 1) % n]
+        if j == ai:
+            d.cmd.sketch.arc.center_point(
+                center=list(arc["center"]), start=list(a), end=list(b),
+                clockwise=arc.get("clockwise", False))
+        else:
+            d.cmd.sketch.line(points=[list(a), list(b)])
+    return n
 
 
 def _apply_feature(d, feat, body):

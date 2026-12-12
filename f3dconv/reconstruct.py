@@ -66,35 +66,70 @@ CLIP_LOOP = [
 # mid cavity meets the bore the real edge is a bore arc; it is drawn here as a
 # chord and resolved by the full bore cut, which removes the enclosed sliver.
 
+# Full-precision section coordinates (exactly as the sectioning kernel returned
+# them). The bore-adjacent vertices in WIRE_MID_RIGHT must sit on the bore
+# cylinder (r=1.6 at [4.45, 8]) to ~1e-7; rounding them to a few decimals leaves
+# the trimmed edge off the cylinder by ~3e-5 mm, which a STEP round-trip flags.
 WIRE_PENTAGON = [[-3.95, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0]]
 
 # mid section (z 1.5..8.5): two separate material regions split by the cavity
 WIRE_MID_LEFT = [
-    [-3.95, 0.0], [2.05, 0.0], [2.05, 3.1867], [1.0794, 3.4816],
-    [-0.3571, 2.7147], [-1.7645, 1.0013], [-2.5299, 1.2339],
-    [-1.8904, 3.3389], [-2.5564, 4.5864],
+    [-3.95, 0.0], [2.05, 0.0], [2.0500000000000007, 3.1867345753147727],
+    [1.079423888131762, 3.4816403939208875],
+    [-0.35707152445648727, 2.714662017288232],
+    [-1.7645023537335751, 1.001300995606665],
+    [-2.529948340156931, 1.2338788145583752],
+    [-1.8903593380397041, 3.3388552772226765],
+    [-2.556444547379298, 4.5863850339415535],
 ]
-WIRE_MID_RIGHT = [  # last two edges bracket the bore (arc drawn as a chord)
-    [5.05, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0],
-    [-1.3936, 8.4136], [-0.1460, 9.0797], [0.4936, 11.1847], [1.2590, 10.9521],
-    [1.4753, 8.7454], [2.2423, 7.3089], [3.1829, 7.0231], [4.9595, 6.4833],
-    [5.05, 6.4558],
+WIRE_MID_RIGHT = [  # last two edges bracket the bore (arc drawn as a chord,
+                    # then trimmed by the full bore cut; endpoints lie on r=1.6)
+    [5.05, 0.0], [9.95, 0.0], [9.95, 7.0],
+    [3.950000000000001, 12.999999999999998], [0.0, 13.0],
+    [-1.3935554526206997, 8.413614966058448],
+    [-0.14602569590182313, 9.079700175398035],
+    [0.4935633062154027, 11.184676638062303],
+    [1.2590092926387868, 10.9520988191106],
+    [1.4753346062576955, 8.745365738626042],
+    [2.242312982890357, 7.30887032603779],
+    [3.1828596930915403, 7.023088825630512],
+    [4.959456182870646, 6.4832751080914965],
+    [5.050000000000001, 6.45576542468525],
 ]
 # top section (z 8.5..10): one material region (notched pentagon), bore separate
 WIRE_TOP = [
-    [-3.95, 0.0], [9.95, 0.0], [9.95, 7.0], [3.95, 13.0], [0.0, 13.0],
-    [-1.3936, 8.4136], [-0.1460, 9.0797], [0.4936, 11.1847], [1.2590, 10.9521],
-    [1.4753, 8.7454], [2.2423, 7.3089], [1.0794, 3.4816], [-0.3571, 2.7147],
-    [-1.7645, 1.0013], [-2.5299, 1.2339], [-1.8904, 3.3389], [-2.5564, 4.5864],
+    [-3.95, 0.0], [9.95, 0.0], [9.95, 7.0],
+    [3.950000000000001, 12.999999999999998], [0.0, 13.0],
+    [-1.3935554526206997, 8.413614966058448],
+    [-0.14602569590182313, 9.079700175398035],
+    [0.4935633062154027, 11.184676638062303],
+    [1.2590092926387868, 10.9520988191106],
+    [1.4753346062576955, 8.745365738626042],
+    [2.2423129828903563, 7.308870326037792],
+    [1.079423888131762, 3.4816403939208875],
+    [-0.35707152445648727, 2.714662017288232],
+    [-1.7645023537335751, 1.001300995606665],
+    [-2.529948340156931, 1.2338788145583752],
+    [-1.8903593380397041, 3.3388552772226765],
+    [-2.556444547379298, 4.5863850339415535],
 ]
 WIRE_CHAMFER = 0.4   # outer-end perimeter chamfer distance (mm)
+
+
+BORE_ARC = {"center": [4.45, 8.0], "after": 11, "clockwise": True}
+# In WIRE_MID_RIGHT the edge from vertex 11 to vertex 12 is the bore boundary:
+# the major arc of the r=1.6 bore cylinder (centre [4.45, 8]), drawn exactly so
+# the resulting edge lies on the cylinder by construction (no chord, no trim).
 
 
 @dataclass
 class WireBuild:
     """The End Piece Wire's three stacked sections, in Z order from the outer end.
-    Each section is (start_expr, length_expr, loops, seed_points): loops are the
-    material regions on XY, seeds pick those regions for the extrude."""
+    Each section is a dict: start/length (Z expressions), lines (closed polyline
+    material regions), arc_loop (a region whose bore edge is a true arc, or None),
+    circles ([cx, cy, r] bore circles cut as holes in this section), and seeds
+    (points picking the material regions for the extrude). The bore is drawn into
+    each section directly, so no separate bore cut is needed."""
     sections: list
     chamfer_edges: list   # [x, y] midpoints of the outer-end perimeter edges
     chamfer_dist: float
@@ -185,14 +220,20 @@ def plan_from_ir(ir) -> BuildPlan | None:
 
     # The End Piece Wire's three stacked sections. The inner breakpoints are the
     # decoded cut depths (1.5 mm and 7 mm), so the solid base is {e} - 8.5 tall.
+    # The bore is drawn into each section (circle where it is a clean hole, true
+    # arc where the mid cavity opens into it), so no separate bore cut is used.
     wire = WireBuild(
         sections=[
-            # outer end: solid pentagon, z [0, e-8.5]
-            ("0", f"{e} - 8.5", [WIRE_PENTAGON], [[8, 2]]),
-            # mid cavity: two regions, z [e-8.5, e-1.5]
-            (f"{e} - 8.5", "7", [WIRE_MID_LEFT, WIRE_MID_RIGHT], [[0, 0.5], [8, 2]]),
-            # top cavity: one region, z [e-1.5, e]
-            (f"{e} - 1.5", "1.5", [WIRE_TOP], [[8, 2]]),
+            # outer end: solid pentagon with the bore hole, z [0, e-8.5]
+            {"start": "0", "length": f"{e} - 8.5", "lines": [WIRE_PENTAGON],
+             "arc_loop": None, "circles": [[*BORE_XY, BORE_R]], "seeds": [[8, 2]]},
+            # mid cavity: two regions, the right one bounded by the real bore arc
+            {"start": f"{e} - 8.5", "length": "7", "lines": [WIRE_MID_LEFT],
+             "arc_loop": {"pts": WIRE_MID_RIGHT, **BORE_ARC},
+             "circles": [], "seeds": [[0, 0.5], [8, 2]]},
+            # top cavity: notched pentagon with the bore hole, z [e-1.5, e]
+            {"start": f"{e} - 1.5", "length": "1.5", "lines": [WIRE_TOP],
+             "arc_loop": None, "circles": [[*BORE_XY, BORE_R]], "seeds": [[8, 2]]},
         ],
         chamfer_edges=[[3.0, 0.0], [9.95, 3.5], [6.95, 10.0],
                        [1.975, 13.0], [-1.975, 6.5]],
@@ -206,7 +247,7 @@ def plan_from_ir(ir) -> BuildPlan | None:
     near = f"{e} + {c}"               # spacer end nearest Clip 1
     far = f"{e} + {c} + {s}"          # spacer end nearest Clip 2
     features = [
-        Feature("hole", "End Piece Wire", {**bore, "z0": "0", "height": e}),
+        # (the End Piece Wire's bore is drawn into its own sections, not here)
         Feature("hole", "Clip 1", {**bore, "z0": e, "height": c}),
         Feature("hole", "Clip 2", {**bore, "z0": far, "height": c}),
         # Blank's bore is blind (leaves a thin outer cap), unlike the Wire's:

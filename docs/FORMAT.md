@@ -308,14 +308,18 @@ chamfered — not a single pocket.
 **End Piece Wire now rebuilt 1:1.** The wire cavity is the one non-prismatic
 body. It is reconstructed as **three stacked cross-sections** along the end-cap
 length (solid pentagon at the outer end; a two-region cavity section; a notched
-top section), then the shared central bore, then the 0.4 mm outer-end perimeter
-chamfer. The two inner Z breakpoints are the decoded −1.5 mm and −7 mm cut
-depths. The section loops were lifted from the STEP wire body with SolidCraft's
-own sectioning kernel (`sketch.fit_curves_to_section`); the rebuilt body matches
-the STEP wire to **7×10⁻⁶ mm³** (volume, area, face count and centre of mass all
-equal), and the converter emits it parametrically (see `reconstruct.WireBuild` /
-`emit._build_wire`). Where the mid cavity meets the bore, the real bore arc is
-drawn as a chord and trimmed by the full bore cut.
+top section), each carrying the central bore, then the 0.4 mm outer-end
+perimeter chamfer. The two inner Z breakpoints are the decoded −1.5 mm and −7 mm
+cut depths. The section loops were lifted from the STEP wire body with
+SolidCraft's own sectioning kernel (`sketch.fit_curves_to_section`); the rebuilt
+body matches the STEP wire to **5×10⁻⁷ mm³** and reproduces its **31-face
+topology exactly**, and the converter emits it parametrically (see
+`reconstruct.WireBuild` / `emit._build_wire`). The bore is drawn straight into
+each section — a real circle where it is a clean hole, a true arc of the r=1.6
+cylinder where the mid cavity opens into it — so every bore edge lies on the
+cylinder by construction and the exported STEP re-imports with **zero geometry
+warnings** (an earlier chord-and-trim shortcut left one edge ~3×10⁻⁵ mm off the
+cylinder).
 
 **Still open for full replay:** mapping each feature's **profile-curve ids** and
 **edge ids** to concrete geometry *directly from the F3D* (a SolidCraft region
