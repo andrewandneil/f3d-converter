@@ -16,10 +16,16 @@ Type codes (low byte = primitive, high bits = flags):
     (0x000 records whose delta is not parallel to the stored unit direction are
      arcs / splines - skipped until typed)
 
-Sketch planes are stored as a frame: two orthonormal 3D unit vectors (the
-sketch x-axis and y-axis) with an origin. We recover every frame, then assign
-each curve to the frame nearest it in the stream, which groups curves by sketch
-and lets us place each sketch on its true plane.
+Sketch plane: validated against a STEP export of the same model, every sketch
+in this document lies on the world XY plane (the part is a 2D cross-section
+extruded along Z). The decoded 2D coordinates overlay the STEP cross-section
+almost exactly, so we place curves directly on XY.
+
+(An earlier revision scanned for "frames" - pairs of consecutive orthonormal
+unit vectors - and treated them as per-sketch planes. That was wrong: the unit
+*direction* field stored inside each line record makes two perpendicular lines
+look like an orthonormal XZ/YZ/rotated frame, so the scan invented planes that
+do not exist and scattered the geometry across them. See docs/FORMAT.md.)
 """
 from __future__ import annotations
 import struct
@@ -141,33 +147,30 @@ def _curve_records(d, lo, hi):
 
 
 def extract_sketches(bulk: bytes, lo: int | None = None, hi: int | None = None):
-    """Decode sketches grouped by plane. Returns list[SketchGroup] (mm)."""
+    """Decode the sketch line geometry onto the XY plane. Returns list[SketchGroup].
+
+    All sketch geometry in this document lies on XY (verified against a STEP
+    export), so we gather every decoded line into one XY sketch group, dropping
+    exact duplicates. Splitting these lines back into the model's individual
+    sketches needs the sketch entity graph, which is not yet walked.
+    """
     if lo is None:
         lo = bulk.find(b"SketchesRoot")
         lo = 0 if lo == -1 else lo
     if hi is None:
         hi = bulk.find(b"BodiesRoot")
         hi = len(bulk) if hi == -1 else hi
-    frames = _find_frames(bulk, lo, hi)
-    if not frames:
-        # fall back: single XY sketch
-        frames = [(lo, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 0.0))]
-    groups: dict[int, SketchGroup] = {}
+    group = SketchGroup(index=0, x_dir=(1.0, 0.0, 0.0), y_dir=(0.0, 1.0, 0.0),
+                        origin_mm=(0.0, 0.0, 0.0))
+    seen = set()
     for off, p, q, constr in _curve_records(bulk, lo, hi):
-        fi = min(range(len(frames)), key=lambda k: abs(frames[k][0] - off))
-        if fi not in groups:
-            foff, xa, ya, o = frames[fi]
-            groups[fi] = SketchGroup(
-                index=fi, x_dir=xa, y_dir=ya,
-                origin_mm=(o[0] * CM_TO_MM, o[1] * CM_TO_MM, o[2] * CM_TO_MM))
         seg = Segment(round(p[0] * CM_TO_MM, 4), round(p[1] * CM_TO_MM, 4),
                       round(q[0] * CM_TO_MM, 4), round(q[1] * CM_TO_MM, 4), constr)
-        if 1e-4 < seg.length() < 1e4:
-            groups[fi].segments.append(seg)
-    out = [g for g in groups.values() if g.segments]
-    for n, g in enumerate(out):
-        g.index = n
-    return out
+        key = tuple(sorted(((seg.x0, seg.y0), (seg.x1, seg.y1))))
+        if 1e-4 < seg.length() < 1e4 and key not in seen:
+            seen.add(key)
+            group.segments.append(seg)
+    return [group] if group.segments else []
 
 
 def extract_line_segments(bulk: bytes, lo=None, hi=None):

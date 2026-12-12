@@ -65,7 +65,7 @@ def test_catalog_and_bodies(ir):
 def test_sketch_geometry_recovered(ir):
     cov = ir.coverage()
     assert cov["line_segments_decoded"] > 50
-    assert cov["sketches_with_geometry"] >= 2
+    assert cov["sketches_with_geometry"] >= 1
 
 
 def test_line_segments_decoded(ir):
@@ -79,17 +79,33 @@ def test_line_segments_decoded(ir):
         assert any(abs(l - expected) < 0.01 for l in lengths), expected
 
 
-def test_sketch_planes_decoded(ir):
-    planes = {sk.plane_name for sk in ir.sketches}
-    # we must separate at least a couple of distinct planes
-    assert len(planes) >= 2
-    # and at least one non-axis-aligned (rotated) plane was recovered
-    assert any(sk.plane_name == "custom" for sk in ir.sketches)
-    # frames are orthonormal
+def test_sketch_on_xy(ir):
+    # The model is a 2D cross-section extruded along Z (verified against a STEP
+    # export): every decoded sketch lies on the world XY plane.
     import math
     for sk in ir.sketches:
+        assert sk.plane_name == "XY"
         for v in (sk.x_dir, sk.y_dir):
             assert abs(math.sqrt(sum(c * c for c in v)) - 1) < 1e-6
+
+
+def test_geometry_matches_step_crosssection(ir):
+    # Edges taken from an independent STEP export of the same part (ground
+    # truth). Each must appear in the decoded XY line geometry.
+    truth = [
+        ((5.95, 0.0), (9.95, 0.0)),      # bottom-right edge, 4.0 mm
+        ((9.95, 0.0), (9.95, 7.0)),      # right edge, 7.0 mm
+        ((3.95, 13.0), (9.95, 7.0)),     # top chamfer, 8.485 mm
+        ((3.15, -3.25), (3.15, 4.0)),    # slot wall, 7.25 mm
+        ((5.1, -0.919), (5.1, 4.0)),     # inner wall, 4.919 mm
+    ]
+    segs = {tuple(sorted(((round(s.x0, 2), round(s.y0, 2)),
+                          (round(s.x1, 2), round(s.y1, 2)))))
+            for sk in ir.sketches for s in sk.segments}
+    for a, b in truth:
+        key = tuple(sorted(((round(a[0], 2), round(a[1], 2)),
+                            (round(b[0], 2), round(b[1], 2)))))
+        assert key in segs, (a, b)
 
 
 def test_unit_systems(ir):

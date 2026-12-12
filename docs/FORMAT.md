@@ -164,24 +164,30 @@ arcs/other and are skipped until typed.
 recovered dimensions (0.4, 0.6, 0.95, 1.575, 2.625, 4.2, 7.25 mm …), confirming
 the decode.
 
-### 7b. Sketch planes (grouping)
+### 7b. Sketch plane (validated against STEP)
 
-Each sketch stores its plane as a **frame**: two consecutive orthonormal 3D unit
-vectors — the sketch x-axis and y-axis — with an origin triple just before them.
-Recovered frames in the sample include XZ (`x=(1,0,0) y=(0,0,1)`), YZ
-(`x=(0,1,0) y=(0,0,1)`) and **rotated planes** (`x=(0.2907,0.9568,0)`, ≈73°
-about Z) — the rotated frames are exactly what produced the stray diagonals when
-everything was flattened onto XY.
+A STEP export of the same part (`AUTOMOTIVE_DESIGN`, 5 `MANIFOLD_SOLID_BREP`
+bodies) was used as ground truth. It shows the part is a 2D cross-section in the
+**XY** plane extruded along **Z** (bbox `Z[-10, 130]` = the 140 mm length).
+Overlaying the decoded 2D line coordinates on the STEP cross-section, they match
+almost exactly — the outer boundary, the `(3.95,13)->(9.95,7)` 8.485 mm chamfer,
+the right edge, the slot walls — so **every sketch lies on XY** and we place the
+geometry there directly.
 
-Each curve is assigned to the frame nearest it in the stream, which groups curves
-by sketch; the emitter then creates each SolidCraft sketch on its decoded plane
-(`plane = {origin, x_dir, y_dir}`), so rotated sketches land on rotated planes
-instead of being flattened.
+> **Important — a trap that cost a rewrite.** An earlier revision scanned the
+> stream for a "frame": two consecutive orthonormal 3D unit vectors, taken as a
+> sketch x-axis / y-axis. This *invented* planes. Each line record stores a unit
+> **direction** vector, so a line along `(1,0,0)` followed by one along `(0,0,1)`
+> reads as an orthonormal "XZ frame", and a pair of angled lines as a "rotated
+> plane". The scan turned these coincidences into XZ/YZ/≈73° planes that do not
+> exist and scattered one XY cross-section across all of them. The STEP overlay
+> disproved them: there are no XZ/YZ/rotated sketches here.
 
-**Still open:** the per-plane *origin* is approximate (taken as the triple before
-the x-axis; the exact affine origin field is not fully pinned), so sketches are
-correctly oriented but may be slightly offset; arc/circle typing (to close
-rounded profiles) and binding extrudes to profiles also remain.
+**Still open:** the decoded lines are not yet split back into the model's five
+individual sketches (needs the sketch entity graph), so they are emitted as one
+XY sketch; this includes construction / trimmed lines that never reach a solid
+body (and so are absent from the STEP edges); arc/circle typing and binding
+extrudes to closed profiles also remain.
 
 ## What is fully vs partially recovered
 
