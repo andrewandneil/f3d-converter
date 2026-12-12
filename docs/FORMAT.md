@@ -183,11 +183,9 @@ geometry there directly.
 > exist and scattered one XY cross-section across all of them. The STEP overlay
 > disproved them: there are no XZ/YZ/rotated sketches here.
 
-**Still open:** the decoded lines are not yet split back into the model's five
-individual sketches, so they are emitted as one XY sketch; this includes
-construction / trimmed lines that never reach a solid body (and so are absent
-from the STEP edges); arc/circle typing and binding extrudes to closed profiles
-also remain.
+All decoded line geometry belongs to a single sketch on XY (see §7c), with real
+and construction lines separated by the per-curve flag (§7c/§7d). Emitted as one
+XY sketch, construction lines flagged as such.
 
 ### 7c. Entity graph (membership) - partially mapped
 
@@ -202,15 +200,27 @@ id + `0x0000`, stride 11 bytes. `@60490` is the five **sketch** ids
 (`199, 1216, 1664, 2025, 5373`). Smaller lists are scattered through the curve
 region (`@72879, @77593, @82647, @116473, @145430`, 5-7 refs each).
 
-Each curve's `EntityGenesis` block also contains several `u64` ids in the
-240-1200 range; a shared id between two blocks does coincide with a shared
-endpoint (e.g. id 347 is the point `(3.15,-3.25)` where two curves meet), so the
-ids carry real connectivity. But resolving the small member-lists against the
-curves did **not** yield clean extrudable loops (ids map to zero, several, or all
-the same curve), so those lists are constraint / dimension groups, not profile
-loops. Splitting the curves into the five sketches and separating construction
-geometry needs the full entity grammar (owner back-references per curve), which
-these heuristics do not recover. This is the main open problem.
+**Owning sketch.** Each curve's `EntityGenesis` block carries a back-reference to
+its owning sketch's id (one of the five from `@60490`). In the sample **all 65
+decoded line curves reference sketch `199`** - the model draws one sketch of
+line work; the other four sketches hold no straight geometry. So there is nothing
+to "split": the apparent clutter is all in one sketch.
+
+**Construction flag (§7d).** Within that sketch each curve has a construction
+flag: a `u32` in the fixed signature
+`0x01000000, <ref>, 0, 0, 0x00000100, FLAG, 0x00000001, 0x00000100`. `FLAG == 1`
+marks construction / reference geometry (mirror centre-lines, trimmed chords,
+layout lines); `FLAG == 0` marks real geometry that bounds the solid. Validated
+against the STEP: the 31 `FLAG == 0` curves reproduce the body outline (outer
+boundary, chamfer, slot walls); the 34 `FLAG == 1` curves are exactly the lines
+absent from the solid - including a `y = 4` line that overshoots the part to
+`x = 11.05` (past the `9.95` bound). `geometry._construction_flag` reads it and
+`Segment.construction` carries it, so the emitter draws construction lines as
+construction geometry.
+
+**Still open:** arc / circle typing (the STEP has 26 circles - sketch fillets
+and the small holes), and binding the recovered extrude distances to the real
+(non-construction) profile loops to rebuild the solids.
 
 ## What is fully vs partially recovered
 

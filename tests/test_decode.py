@@ -89,6 +89,25 @@ def test_sketch_on_xy(ir):
             assert abs(math.sqrt(sum(c * c for c in v)) - 1) < 1e-6
 
 
+def test_construction_flag_recovered(ir):
+    segs = [s for sk in ir.sketches for s in sk.segments]
+    real = [s for s in segs if not s.construction]
+    cons = [s for s in segs if s.construction]
+    # both classes are present and the real profile is a meaningful subset
+    assert len(real) >= 25
+    assert len(cons) >= 20
+    # the y=4 line that overshoots the part (x up to 11.05 > 9.95 bound) is
+    # construction, not a body edge
+    overshoot = [s for s in segs
+                 if max(s.x0, s.x1) > 10.5 and abs(s.y0 - 4) < 0.1 and abs(s.y1 - 4) < 0.1]
+    assert overshoot and all(s.construction for s in overshoot)
+    # a known real body edge is not construction
+    bottom = [s for s in segs
+              if {(round(s.x0, 2), round(s.y0, 2)), (round(s.x1, 2), round(s.y1, 2))}
+              == {(5.95, 0.0), (9.95, 0.0)}]
+    assert bottom and not any(s.construction for s in bottom)
+
+
 def test_geometry_matches_step_crosssection(ir):
     # Edges taken from an independent STEP export of the same part (ground
     # truth). Each must appear in the decoded XY line geometry.

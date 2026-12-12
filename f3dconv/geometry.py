@@ -106,8 +106,28 @@ def _find_frames(d, lo, hi):
     return frames
 
 
+def _construction_flag(d, a, b):
+    """Read a curve entity's construction flag from its EntityGenesis block.
+
+    Each curve carries a fixed u32 slot that is 1 for construction / reference
+    geometry and 0 for real geometry that bounds a solid. It sits in the signature
+    ``0x1000000, <ref>, 0, 0, 0x100, FLAG, 0x1, 0x100``. (Verified against a STEP
+    export: flag==0 edges reproduce the body outline; flag==1 are the mirror
+    centre-lines, trimmed chords and other reference lines absent from the solid.)
+    """
+    try:
+        u = [_u32(d, i) for i in range(a, b - 4, 4)]
+    except Exception:
+        return False
+    for i in range(len(u) - 7):
+        if (u[i] == 0x1000000 and u[i + 2] == 0 and u[i + 3] == 0
+                and u[i + 4] == 0x100 and u[i + 6] == 0x1 and u[i + 7] == 0x100):
+            return u[i + 5] != 0
+    return False
+
+
 def _curve_records(d, lo, hi):
-    """Yield (offset, kind, (x0,y0), (x1,y1), construction) for planar lines."""
+    """Yield (offset, (x0,y0), (x1,y1), construction) for planar lines."""
     occ = []
     s = lo
     while True:
@@ -139,7 +159,8 @@ def _curve_records(d, lo, hi):
                             if 1e-4 < dlen < 1e3 and abs(ulen - 1) < 1e-3:
                                 cross = v[3] * v[7] - v[4] * v[6]
                                 if abs(cross) < 1e-4 * dlen:  # delta ∥ unit dir => line
-                                    yield a, (v[0], v[1]), (v[0] + v[3], v[1] + v[4]), False
+                                    constr = _construction_flag(d, a, b)
+                                    yield a, (v[0], v[1]), (v[0] + v[3], v[1] + v[4]), constr
                     break
                 i = j
                 continue
