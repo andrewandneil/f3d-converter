@@ -146,18 +146,23 @@ Decoded type codes (low byte = primitive, high bits = flags):
 
 | code | meaning |
 |---|---|
-| `0x004` | line given as two explicit endpoints `P0, P1` |
-| `0x000` | line given as `start + (direction * length)` |
+| `0x000` | **the real line geometry**: `start(3) + delta(3) + unit-direction(3)` + extent/bbox tail, where `end = start + delta` and `unit = delta / \|delta\|` |
+| `0x004` | the curve's axis-aligned **bounding box** (4 corner points) — *not* the curve; must be ignored |
 | bit `0x200` | construction / reference geometry |
-| `0x000` with 24–31 doubles | arc / circle / spline (not yet typed) |
 
-`tc=0x000` is polymorphic: the subtype with a start point, a delta vector and a
-matching **unit direction** is a line (end = start + delta); other `0x000`
-records (24–31 doubles whose delta is not parallel to the stored direction) are
-arcs/splines and are skipped for now.
+`0x000` is polymorphic. A record whose `delta` is parallel to its stored unit
+direction is a **line** (recovered). Records whose second/third triples are not a
+small delta + matching unit vector (e.g. `n=19` point/projection records) are
+arcs/other and are skipped until typed.
+
+> **Important:** an earlier revision of this decoder mistook the `0x004`
+> bounding-box records for lines and emitted their *top edge* as the segment.
+> That produced plausible-looking but wrong geometry. The real line definition
+> is always the `0x000` record.
 
 `geometry.extract_sketches` decodes the line segments; their lengths match the
-recovered dimensions (0.55, 4.2, 7.25, 2.625, 13.0 mm …), confirming the decode.
+recovered dimensions (0.4, 0.6, 0.95, 1.575, 2.625, 4.2, 7.25 mm …), confirming
+the decode.
 
 ### 7b. Sketch planes (grouping)
 

@@ -8,10 +8,13 @@ curve's control geometry as (x, y, z) triples in centimetres, expressed in the
 owning sketch's 2D frame (z == 0 on the sketch plane).
 
 Type codes (low byte = primitive, high bits = flags):
-    0x004  line, two explicit endpoints  P0, P1
-    0x000  line, start point + (direction * length)
+    0x000  the real line definition: start point + (direction * length) vector
+           + a redundant unit direction. This is what we decode.
+    0x004  a curve's axis-aligned BOUNDING BOX (4 corner points), not the curve
+           itself - ignored.
     0x200  flag bit: construction / reference geometry
-    (other 0x000 records with 24-31 doubles are arcs / splines - not yet typed)
+    (0x000 records whose delta is not parallel to the stored unit direction are
+     arcs / splines - skipped until typed)
 
 Sketch planes are stored as a frame: two orthonormal 3D unit vectors (the
 sketch x-axis and y-axis) with an origin. We recover every frame, then assign
@@ -119,22 +122,17 @@ def _curve_records(d, lo, hi):
                     j += 8
                 if c >= 6:
                     tc = _u32(d, i - 8)
-                    if tc < 0x1000 and (tc & 0xFF) == 4:
-                        # type 0x004: line as two explicit endpoints (unambiguous).
-                        v = [_f64(d, i + 8 * k) for k in range(6)]
-                        if abs(v[2]) < 1e-6 and abs(v[5]) < 1e-6:
-                            yield a, (v[0], v[1]), (v[3], v[4]), bool(tc & 0x200)
-                    elif tc == 0 and c >= 9:
-                        # type 0x000 line: start + delta + unit-direction. We accept
-                        # it only when the delta is parallel to the stored unit
-                        # direction, which rejects arcs/splines sharing this code.
+                    # Only type 0x000 carries the real line geometry. (0x004 is the
+                    # curve's bounding box; its first two points are a bbox edge, not
+                    # the line, so we must not use it.)
+                    if tc == 0 and c >= 9:
                         v = [_f64(d, i + 8 * k) for k in range(9)]
                         if abs(v[2]) < 1e-6 and abs(v[5]) < 1e-6 and abs(v[8]) < 1e-6:
-                            dlen = math.hypot(v[3], v[4])
-                            ulen = math.hypot(v[6], v[7])
+                            dlen = math.hypot(v[3], v[4])     # |direction*length|
+                            ulen = math.hypot(v[6], v[7])     # stored unit direction
                             if 1e-4 < dlen < 1e3 and abs(ulen - 1) < 1e-3:
                                 cross = v[3] * v[7] - v[4] * v[6]
-                                if abs(cross) < 1e-4 * dlen:   # delta ∥ unit dir => line
+                                if abs(cross) < 1e-4 * dlen:  # delta ∥ unit dir => line
                                     yield a, (v[0], v[1]), (v[0] + v[3], v[1] + v[4]), False
                     break
                 i = j

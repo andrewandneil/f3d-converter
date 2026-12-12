@@ -73,9 +73,10 @@ def test_line_segments_decoded(ir):
     assert len(segs) >= 50
     # decoded line lengths must match recovered dimension values
     import math
-    lengths = {round(math.hypot(s.x1 - s.x0, s.y1 - s.y0), 2) for s in segs}
-    for expected in (13.0, 7.25, 4.2, 2.62, 0.55):
-        assert any(abs(l - expected) < 0.02 for l in lengths), expected
+    lengths = {round(math.hypot(s.x1 - s.x0, s.y1 - s.y0), 3) for s in segs}
+    # decoded line lengths must match recovered dimension values
+    for expected in (7.25, 4.2, 2.625, 1.575, 0.6):
+        assert any(abs(l - expected) < 0.01 for l in lengths), expected
 
 
 def test_sketch_planes_decoded(ir):
