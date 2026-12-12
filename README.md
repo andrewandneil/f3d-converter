@@ -23,7 +23,7 @@ documented in [`docs/FORMAT.md`](docs/FORMAT.md).
 
 ## Status
 
-Verified on the two sample designs in `samples/`:
+Verified on two private sample designs (not distributed with this repo):
 
 - **`cob_led_assembly.f3d`** (23 timeline items, 5 bodies):
   - Every body matches the STEP in name, volume and face count.
@@ -100,8 +100,8 @@ f3dconv/
   emit.py, decode.py, reconstruct.py, ir.py, geometry.py
                   the earlier STEP-guided emitter (`convert --legacy`)
 docs/FORMAT.md    the reverse-engineered .f3d / Neutron specification
-tests/            pytest suite (needs SolidCraft)
-samples/          the two verified sample designs
+tests/            pytest suite (needs SolidCraft and the private
+                  sample .f3d files in samples/, which are not included)
 ```
 
 ## Disclaimer

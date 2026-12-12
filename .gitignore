@@ -5,3 +5,10 @@ __pycache__/
 *.egg-info/
 *.sc
 build/
+
+# your design files are never committed
+*.f3d
+*.step
+*.stp
+*.smb
+*.smbh
