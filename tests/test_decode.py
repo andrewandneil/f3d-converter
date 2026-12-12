@@ -62,19 +62,33 @@ def test_catalog_and_bodies(ir):
     assert ir.catalog.get("Geometry", 0) > 100
 
 
-def test_sketch_points_recovered(ir):
+def test_sketch_geometry_recovered(ir):
     cov = ir.coverage()
-    assert cov["sketch_points_recovered"] > 50
+    assert cov["line_segments_decoded"] > 50
+    assert cov["sketches_with_geometry"] >= 2
 
 
 def test_line_segments_decoded(ir):
-    segs = ir.sketches[0].segments
+    segs = [s for sk in ir.sketches for s in sk.segments]
     assert len(segs) >= 50
     # decoded line lengths must match recovered dimension values
     import math
     lengths = {round(math.hypot(s.x1 - s.x0, s.y1 - s.y0), 2) for s in segs}
     for expected in (13.0, 7.25, 4.2, 2.62, 0.55):
         assert any(abs(l - expected) < 0.02 for l in lengths), expected
+
+
+def test_sketch_planes_decoded(ir):
+    planes = {sk.plane_name for sk in ir.sketches}
+    # we must separate at least a couple of distinct planes
+    assert len(planes) >= 2
+    # and at least one non-axis-aligned (rotated) plane was recovered
+    assert any(sk.plane_name == "custom" for sk in ir.sketches)
+    # frames are orthonormal
+    import math
+    for sk in ir.sketches:
+        for v in (sk.x_dir, sk.y_dir):
+            assert abs(math.sqrt(sum(c * c for c in v)) - 1) < 1e-6
 
 
 def test_unit_systems(ir):

@@ -19,7 +19,8 @@ This is a clean-room reverse-engineering effort — see
 | feature census / timeline (sketch, extrude, fillet, chamfer, mirror, …) | ✅ complete |
 | unit systems, component name | ✅ complete |
 | **sketch line geometry (type codes decoded, real coords)** | ✅ lines complete |
-| per-sketch plane separation, arc/circle typing, closed profiles | 🟡 partial |
+| **per-sketch plane frames + grouping (XZ/YZ/rotated)** | ✅ orientation complete |
+| exact plane origins, arc/circle typing, closed profiles | 🟡 partial |
 | feature replay (bind extrudes to profiles, topology naming) | 🔜 frontier |
 | ASM B-rep solids (`.smb`) | ⛔ out of scope (proprietary kernel) |
 

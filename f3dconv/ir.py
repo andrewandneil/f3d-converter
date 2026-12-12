@@ -35,6 +35,10 @@ class Sketch:
     index: int
     points: list[SketchPoint] = field(default_factory=list)
     segments: list[LineSeg] = field(default_factory=list)
+    x_dir: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    y_dir: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    origin_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    plane_name: str = "XY"
     x_range: tuple[float, float] | None = None
     y_range: tuple[float, float] | None = None
 

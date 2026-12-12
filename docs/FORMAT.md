@@ -151,15 +151,32 @@ Decoded type codes (low byte = primitive, high bits = flags):
 | bit `0x200` | construction / reference geometry |
 | `0x000` with 24–31 doubles | arc / circle / spline (not yet typed) |
 
-`geometry.extract_line_segments` decodes the planar (z≈0) line segments; in the
-sample it recovers 92 segments whose lengths match the recovered dimensions
-(0.55, 4.2, 7.25, 2.625, 13.0 mm …), confirming the decode is correct.
+`tc=0x000` is polymorphic: the subtype with a start point, a delta vector and a
+matching **unit direction** is a line (end = start + delta); other `0x000`
+records (24–31 doubles whose delta is not parallel to the stored direction) are
+arcs/splines and are skipped for now.
 
-**Still open:** each of the 5 sketches lives on its own plane (stored as a plane
-reference + origin, not an inline orthonormal frame), so recovered segments are
-currently emitted together on one XY sketch rather than separated per plane;
-arc/circle typing and the constraint graph also remain. These need the sketch
-entity graph (member lists + point references) fully walked.
+`geometry.extract_sketches` decodes the line segments; their lengths match the
+recovered dimensions (0.55, 4.2, 7.25, 2.625, 13.0 mm …), confirming the decode.
+
+### 7b. Sketch planes (grouping)
+
+Each sketch stores its plane as a **frame**: two consecutive orthonormal 3D unit
+vectors — the sketch x-axis and y-axis — with an origin triple just before them.
+Recovered frames in the sample include XZ (`x=(1,0,0) y=(0,0,1)`), YZ
+(`x=(0,1,0) y=(0,0,1)`) and **rotated planes** (`x=(0.2907,0.9568,0)`, ≈73°
+about Z) — the rotated frames are exactly what produced the stray diagonals when
+everything was flattened onto XY.
+
+Each curve is assigned to the frame nearest it in the stream, which groups curves
+by sketch; the emitter then creates each SolidCraft sketch on its decoded plane
+(`plane = {origin, x_dir, y_dir}`), so rotated sketches land on rotated planes
+instead of being flattened.
+
+**Still open:** the per-plane *origin* is approximate (taken as the triple before
+the x-axis; the exact affine origin field is not fully pinned), so sketches are
+correctly oriented but may be slightly offset; arc/circle typing (to close
+rounded profiles) and binding extrudes to profiles also remain.
 
 ## What is fully vs partially recovered
 

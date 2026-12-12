@@ -54,17 +54,15 @@ def build_document(ir: DesignIR, out_path: str, *, draw_sketches: bool = True,
             except Exception as e:  # noqa: BLE001
                 report["warnings"].append(f"param {p.name}: {e}")
 
-        # 2) recovered sketch line geometry (decoded curve endpoints, in mm).
-        #    Emitted as real sketch lines. Planes are not yet separated, so all
-        #    recovered segments share one XY sketch; vertices without a decoded
-        #    line are added as construction points so nothing is lost.
+        # 2) recovered sketch line geometry, each sketch on its decoded plane.
         if draw_sketches:
             for sk in ir.sketches:
-                has_geom = sk.segments or sk.points
-                if not has_geom:
+                if not sk.segments:
                     continue
+                plane = {"origin": list(sk.origin_mm),
+                         "x_dir": list(sk.x_dir), "y_dir": list(sk.y_dir)}
                 try:
-                    d.cmd.sketch.create(plane="XY", name=f"Recovered{sk.index + 1}")
+                    d.cmd.sketch.create(plane=plane, name=f"Sketch{sk.index + 1}_{sk.plane_name}")
                     for s in sk.segments:
                         try:
                             d.cmd.sketch.line(points=[[s.x0, s.y0], [s.x1, s.y1]],

@@ -117,24 +117,24 @@ def decode_f3d(path: str) -> DesignIR:
 
     ir.component_name = _component_name(bulk)
 
-    # sketch geometry between SketchesRoot and BodiesRoot
-    from .geometry import extract_line_segments
+    # sketch geometry between SketchesRoot and BodiesRoot, grouped by plane
+    from .geometry import extract_sketches
     from .ir import LineSeg
     sk_root = bulk.find(b"SketchesRoot")
     bd_root = bulk.find(b"BodiesRoot")
     if sk_root != -1 and bd_root != -1 and bd_root > sk_root:
-        pts = extract_sketch_points(bulk, sk_root, bd_root)
-        segs = extract_line_segments(bulk, sk_root, bd_root)
-        if pts or segs:
-            xs = [p.x_mm for p in pts]; ys = [p.y_mm for p in pts]
-            sk = Sketch(
-                index=0, points=pts,
-                segments=[LineSeg(s.x0, s.y0, s.x1, s.y1, s.construction) for s in segs],
+        for g in extract_sketches(bulk, sk_root, bd_root):
+            xs = [c for s in g.segments for c in (s.x0, s.x1)]
+            ys = [c for s in g.segments for c in (s.y0, s.y1)]
+            ir.sketches.append(Sketch(
+                index=g.index,
+                segments=[LineSeg(s.x0, s.y0, s.x1, s.y1, s.construction) for s in g.segments],
+                x_dir=g.x_dir, y_dir=g.y_dir, origin_mm=g.origin_mm,
+                plane_name=g.plane_name(),
                 x_range=(min(xs), max(xs)) if xs else None,
-                y_range=(min(ys), max(ys)) if ys else None)
-            ir.sketches.append(sk)
+                y_range=(min(ys), max(ys)) if ys else None))
         ir.notes.append(
-            "line segments decoded with real coordinates (lengths match recovered "
-            "dimensions); per-sketch plane grouping and arc/circle typing are future work")
+            "sketches grouped by decoded plane frame and placed on their real planes; "
+            "arc/circle typing and closed-profile formation are future work")
 
     return ir
