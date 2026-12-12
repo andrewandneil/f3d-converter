@@ -117,6 +117,8 @@ class SketchEmitter:
                     cmd.constraint.fix(entity=self.pt[p.id], fixed=True)
             except Exception as e:  # noqa: BLE001
                 self.warn.append(f"point {p.id}: {str(e)[:160]}")
+        for t in self.sk.texts:
+            self._text(t)
         # projected (reference) curves and points are fixed, as Fusion's are
         proj = [self.cv[c.id] for c in order if c.projected and c.id in self.cv
                 and self.cv[c.id] not in self.fixed]
@@ -492,8 +494,21 @@ class SketchEmitter:
                 elif k.kind == "midpoint":
                     pi = kinds.index("P")
                     cmd.midpoint(point=ops[pi], line=ops[1 - pi])
+                elif k.kind == "concentric" and "E" in kinds:
+                    # SolidCraft's concentric takes circles and arcs: an
+                    # ellipse shares its centre point instead
+                    cs = [self.sk.curves[i].center for i in k.refs]
+                    a, b = (self._op(c) for c in cs)
+                    if a is None or b is None:
+                        self.warn.append(f"constraint {k.id}: centre not drawn")
+                        continue
+                    if a != b:
+                        cmd.coincident(a=a, b=b)
                 elif k.kind == "concentric":
                     cmd.concentric(a=ops[0], b=ops[1])
+                elif k.kind == "polygon":
+                    if not self._polygon(k):
+                        continue
                 elif k.kind in ("parallel", "perpendicular", "collinear", "tangent"):
                     getattr(cmd, k.kind)(a=ops[0], b=ops[1])
                 elif k.kind == "equal":
@@ -507,6 +522,85 @@ class SketchEmitter:
             except Exception as e:  # noqa: BLE001
                 self.warn.append(f"constraint {k.id} ({k.kind} {kinds}): {str(e)[:140]}")
         return made
+
+    # fonts with Arial's / Times' / Courier's metrics, for when the original
+    # is not installed
+    SUBSTITUTE = {"arial": "Liberation Sans", "helvetica": "Liberation Sans",
+                  "times new roman": "Liberation Serif", "courier new": "Liberation Mono"}
+
+    CAP_HEIGHT = 0.716   # Arial / Liberation Sans cap height per em
+
+    def _text(self, t):
+        """A sketch text where Fusion put it: centred in its box, along its
+        baseline. Fusion's height is the font size; SolidCraft's is the
+        capital height. A mirrored text (it reads right from the far side)
+        is drawn, then mirrored about its up axis: SolidCraft keeps the
+        mirrored copy as outlines, fixed in place, not as editable text."""
+        cmd = self.d.cmd.sketch
+        loc = (self.sk.points[t.centre].xy if t.centre in self.sk.points else
+               (t.origin[0] + t.height / 2 * (t.xdir[0] + t.ydir[0]),
+                t.origin[1] + t.height / 2 * (t.xdir[1] + t.ydir[1])))
+        c = self.xy(loc)
+        up = self.xy((loc[0] + t.ydir[0], loc[1] + t.ydir[1]))
+        ux, uy = up[0] - c[0], up[1] - c[1]
+        bx = self.xy((loc[0] + t.xdir[0], loc[1] + t.xdir[1]))
+        mirrored = (bx[0] - c[0]) * uy - (bx[1] - c[1]) * ux < 0
+        ang = math.degrees(math.atan2(-ux, uy))          # baseline = up turned -90°
+        kw = {"text": t.text, "at": c, "height": round(t.height * self.CAP_HEIGHT, 9),
+              "angle": round(ang, 9), "align": "center", "vertical_align": "middle"}
+        made = None
+        for font in (t.font, self.SUBSTITUTE.get(t.font.lower()), ""):
+            if font is None:
+                continue
+            try:
+                made = cmd.text(**dict(kw, font=font))
+            except Exception as e:  # noqa: BLE001
+                if "font" in str(e):
+                    continue
+                self.warn.append(f"text {t.id} '{t.text}': {str(e)[:140]}")
+                return
+            if font != t.font:
+                self.warn.append(f"text {t.id} '{t.text}': font {t.font} not installed; "
+                                 f"used {font or 'the built-in font'}")
+            break
+        if not made:
+            return
+        if not mirrored:
+            return
+        curves = made["created"]["curves"]
+        ax = cmd.line(points=[c, [c[0] + ux, c[1] + uy]], construction=True,
+                      infer=False, connect=False)["created"]["curves"][0]
+        m = cmd.mirror(entities=curves, line=ax)
+        cmd.delete(entities=[made["link"], ax])
+        cmd.constraint.fix(entities=m["created"]["curves"], fixed=True)
+        self.warn.append(f"text {t.id} '{t.text}': mirrored as in Fusion; kept as "
+                         "outlines (SolidCraft cannot mirror live text)")
+
+    def _polygon(self, k):
+        """Fusion's polygon: corners (in order) then the centre. The sides
+        are the lines joining consecutive corners; SolidCraft's polygon
+        constraint makes them equal on one circle, and the centre is held as
+        the midpoint of a construction diagonal (even sides)."""
+        cmd = self.d.cmd.sketch
+        corners, centre = k.refs[:-1], k.refs[-1]
+        n = len(corners)
+        sides = []
+        for j in range(n):
+            a, b = corners[j], corners[(j + 1) % n]
+            c = next((c for c in self.sk.curves.values() if c.kind == "line"
+                      and {c.start, c.end} == {a, b} and c.id in self.cv), None)
+            if c is None:
+                self.warn.append(f"constraint {k.id}: polygon side {j} not drawn")
+                return False
+            sides.append(self.cv[c.id])
+        cmd.constraint.polygon(lines=sides)
+        if n % 2 == 0 and centre in self.pt:
+            r = cmd.line(points=[self.pt[corners[0]], self.pt[corners[n // 2]]],
+                         construction=True, infer=False, connect=False)
+            cmd.constraint.midpoint(point=self.pt[centre], line=r["created"]["curves"][0])
+        elif centre in self.pt:
+            self.warn.append(f"constraint {k.id}: odd polygon's centre left free")
+        return True
 
     # -- dimensions ------------------------------------------------------------
     def dimensions(self):

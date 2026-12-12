@@ -48,6 +48,7 @@ CONSTRAINT_TYPES = {
     0x100: "tangent",
     0x200: "symmetry",
     0x1000: "midpoint",
+    0x2000: "polygon",           # a regular polygon: its corners, then its centre
 }
 
 
@@ -108,6 +109,7 @@ class Sketch:
     constraints: list = field(default_factory=list)
     dimensions: list = field(default_factory=list)
     members: list = field(default_factory=list)
+    texts: list = field(default_factory=list)
 
 
 class Records:
@@ -286,6 +288,59 @@ def _ellipse(eid, r, T, ds):
     if not full and len(refs) >= 3:
         c.start, c.end = refs[2], refs[1]
     return c
+
+
+@dataclass
+class Text:
+    id: int
+    text: str
+    font: str
+    height: float                 # mm
+    origin: tuple                 # sketch-local mm: the text frame's corner
+    xdir: tuple                   # the text's baseline direction
+    ydir: tuple                   # its up direction (x cross y < 0: mirrored)
+    frame: list = field(default_factory=list)   # its box: 4 construction lines
+    centre: int = None                          # the box's centre point
+
+
+def parse_text(eid, r):
+    """A sketch text: ... [u32 n][UTF-16 font] 00 [f64 height cm] 01 [u64]
+    ... [u32 n][UTF-16 text] ... [u32 400 weight] 5 bytes, then a 4x4
+    placement (row-major, cm) whose x and y columns are the text's axes and
+    whose translation is the frame corner."""
+    try:
+        k = r.find(b"\x90\x01\x00\x00")
+        if k < 0:
+            return None
+        m = [_d(r, k + 9 + 8 * j) for j in range(16)]
+        if abs(m[15] - 1) > 1e-9:
+            return None
+        # the font: the UTF-16 run before the height double
+        font, height, text = None, None, None
+        p = r.find(b"txt_tag_base")
+        q = p
+        while q < k:
+            n = _u32(r, q)
+            if 0 < n < 64 and q + 4 + 2 * n <= k:
+                try:
+                    st = r[q + 4:q + 4 + 2 * n].decode("utf-16le")
+                except UnicodeDecodeError:
+                    st = None
+                if st and st.isprintable() and all(ord(ch) < 0x3000 for ch in st):
+                    if font is None:
+                        font = st
+                        height = _d(r, q + 4 + 2 * n + 1) * 10
+                        q += 4 + 2 * n + 9
+                        continue
+                    text = st
+                    break
+            q += 1
+        if not font or text is None:
+            return None
+        return Text(eid, text, font, height, (m[3] * 10, m[7] * 10),
+                    (m[0], m[4]), (m[1], m[5]))
+    except (struct.error, IndexError):
+        return None
 
 
 SPLINE_TOL = bytes.fromhex("95d626e80b2e113e")      # 1e-9, after the degree
@@ -478,6 +533,11 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
                 if pt:
                     sk.points[i] = pt
                 continue
+            if b"textex_tag" in whole:
+                tx = parse_text(i, whole)
+                if tx:
+                    sk.texts.append(tx)
+                continue
             if b"crv_secondary_id" not in whole:
                 continue
             r, T = data_record(R, i, b"crv_secondary_id", 96)
@@ -525,9 +585,15 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
                         cv.start = x
                     elif math.dist(q, cv.p1) < 1e-6 and cv.end is None:
                         cv.end = x
+        texts = {t.id for t in sk.texts}
         for i in cons_ids:
             c = parse_constraint(i, R.body(i))
-            if c:
+            if c and texts & set(c.refs):
+                # a text's link to its box: [text, 4 frame lines, centre]
+                t = next(t for t in sk.texts if t.id in c.refs)
+                t.frame = [i for i in c.refs if i in sk.curves]
+                t.centre = next((i for i in c.refs if i in sk.points), None)
+            elif c:
                 sk.constraints.append(c)
         for i in dim_ids:
             r = R.body(i)
