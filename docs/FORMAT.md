@@ -381,6 +381,80 @@ Results:
 * `panasonic-ju-455-lever`: 5 items, including a two-distance chamfer. The
   volume matches and the boolean difference is empty.
 
+## 9. Sketch entities, constraints and dimensions (`f3dconv/sketchdb.py`)
+
+Fusion's own sketch, not the region set: every point, line, arc and circle,
+the construction and projected flags, every geometric constraint and every
+dimension with its expression and parameter. Class codes change between files
+and Fusion versions (cob/lever: constraint 265/281, point 350/314, line 278/267,
+arc/circle 359/368), so records are recognised by structure. References are
+`01 + u64 id`; operand lists are `[u32 n] n * (01 u64, u16, u32 slot)` (stride
+15; the u32 is a sequence number, not a role).
+
+* **Sketch** (id from SketchesRoot). Record 0: the constraint id list, then
+  the dimension id list. Record 1: refs `[plane entity, ...]`, then the member
+  entity list.
+* **Sketch plane**: the first ref of record 1 is an entity whose record holds
+  16 doubles at offset 22: a row-major 4x4, translation in the last column, cm.
+  A short record is the identity (XY). The lever sketch is on XZ (columns x = X,
+  y = -Z, n = Y); the cob face sketches are `diag(-1, 1, -1)` at z = 0, -10 and
+  -1.5.
+* **Point**: after the `pt_tag` attribute's u64 (`j`): `[j+14]` origin, `[j+16]`
+  fixed (the projected sketch origin has `01 01 01` at j+14..16), `[j+17]`
+  projected from the model; x and y doubles (cm) at `j+19`, `j+27`.
+* **Curve**: after `crv_secondary_id`'s u64 (`T`), 12 doubles. Line: start(3),
+  delta(3), dir(3). Arc/circle: centre(3), normal(3), x-dir(3), radius, start
+  angle, sweep (2 pi = circle). At `T+96` the point refs: a line has end, start;
+  an arc has centre, end, start. After the refs, one byte later, the
+  **projected** flag; the u32 just before `01 00 00 00 00 01` is the
+  **construction** flag.
+* **Constraint**: `r[19] == 01`, operand list at 20. The type is a bit mask,
+  the u32 at `t+19` after the EntityGenesis string. Each was verified against the
+  decoded geometry:
+
+  | mask | constraint | operands |
+  |---|---|---|
+  | 0x1 | coincident | point-point, point-curve |
+  | 0x4 | concentric | 2 arcs/circles |
+  | 0x10 / 0x20 | parallel / perpendicular | 2 lines |
+  | 0x40 / 0x80 | horizontal / vertical | 1 line |
+  | 0x800 | equal | 2 curves |
+  | 0x1000 | midpoint | line + point |
+
+  Not seen in the samples, so these meanings are guesses: 0x2 collinear,
+  0x100 tangent, 0x200 symmetry.
+* **Dimension**: an operand list, often led by a null ref. Linear: 2 points,
+  aligned distance. Diameter: 1 circle. Angular: 2 lines. The value text is a
+  UTF-16 string holding Fusion's expression (`( 15 / 2 ) * 1 mm`), then the
+  text position. Its parameter is the entity `id + 1` in the parameter table
+  (`d1`, `d2`, ...).
+* **Feature parameters** (`d32 = AlongDistance` of Extrude1, `d15/d16` =
+  Distance 1/2 of the lever chamfer): the last reference to the parameter id
+  lies inside its feature's record span. The role tag is the string before the
+  `dN` name.
+
+**Rebuild** (`f3dconv/sketch_emit.py`):
+
+* Each sketch is made on its real face, or else on Fusion's plane.
+* Points are shared between curves exactly as in Fusion, and the Fusion
+  origin point is SolidCraft's `origin`.
+* Projected curves and points become **linked projections** of the model edges
+  and vertices under them (`sketch.project`, `projection_link`). Where the edge
+  under a projection is not Fusion's, they are fixed geometry instead.
+* Constraints are applied as decoded. Horizontal and vertical are mapped
+  through the frame.
+* Dimensions are driven by Fusion's expression text. Parameters are renamed to
+  Fusion's names, and so are the extrude, fillet and chamfer inputs.
+* Extrude profiles are the SolidCraft profiles that lie inside Fusion's cached
+  profile and together have its area.
+
+Results:
+
+* Every sketch in both samples rebuilds with Fusion's exact coordinates.
+* All are dof 0 except cob Sketch1, which has dof 1: a construction line end
+  with only horizontal, 7 mm and 45 deg on it.
+* The geometry still matches the STEP.
+
 ## What is fully vs partially recovered
 
 | layer | status |
@@ -393,5 +467,5 @@ Results:
 | SAB B-rep reader (finals + per-feature cache) | **complete** for planes, cylinders, cones, lines, arcs |
 | sketches with arcs and circles, on their real faces | **complete** |
 | extrude / fillet / chamfer / mirror / work plane replay from F3D refs | **complete** for both samples |
-| sketch constraints and dimensions | frontier (sketches are placed unconstrained) |
+| sketch entities, constraints, dimensions, dN names, projections | **complete** for both samples (mask 0x2/0x100/0x200 meanings unverified) |
 | splines, revolve, sweep, loft, shell, patterns | not yet seen in samples |

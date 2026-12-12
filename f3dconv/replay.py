@@ -22,6 +22,8 @@ from __future__ import annotations
 import math
 
 from . import fusion as F
+from . import sketchdb as SD
+from .sketch_emit import SketchEmitter
 from .fusion import add, cross, dot, mul, norm, sub, unit
 
 TOL = 1e-4          # mm
@@ -141,6 +143,156 @@ def _face_loops_2d(face, to2, n=24):
     return polys
 
 
+def _polys_area(polys):
+    """Even-odd area of a polygon set (outer loops minus their holes)."""
+    def signed(poly):
+        return 0.5 * sum(poly[i][0] * poly[(i + 1) % len(poly)][1]
+                         - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))
+    total = 0.0
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        a = abs(signed(poly))
+        # depth: how many other loops contain one of this loop's points
+        depth = sum(1 for q in polys if q is not poly and len(q) >= 3 and _pip(poly[0], [q]))
+        total += a if depth % 2 == 0 else -a
+    return total
+
+
+def _on_curve(p, c, tol=1e-6):
+    if c.get("type") == "line" or c.get("center_at") is None:
+        a, b = c["start_at"], c["end_at"]
+        return _seg_dist(p, a, b) < tol
+    o = c["center_at"]
+    r = c.get("radius") or math.dist(o, c["start_at"])
+    if abs(math.dist(p, o) - r) > tol:
+        return False
+    if c.get("type") == "circle":
+        return True
+    return _arc_has(c, math.atan2(p[1] - o[1], p[0] - o[0]))
+
+
+def _arc_span(c):
+    o, a, b = c["center_at"], c["start_at"], c["end_at"]
+    t0 = math.atan2(a[1] - o[1], a[0] - o[0])
+    t1 = math.atan2(b[1] - o[1], b[0] - o[0])
+    while t1 <= t0 + 1e-12:
+        t1 += 2 * math.pi
+    return t0, t1
+
+
+def _arc_has(c, t, tol=1e-6):
+    t0, t1 = _arc_span(c)
+    while t < t0 - tol:
+        t += 2 * math.pi
+    while t > t0 + 2 * math.pi - tol:
+        t -= 2 * math.pi
+    return t <= t1 + tol
+
+
+def _is_round(c):
+    return c.get("center_at") is not None and c.get("type") != "line"
+
+
+def _radius(c):
+    return c.get("radius") or math.dist(c["center_at"], c["start_at"])
+
+
+def _crossings(a, b):
+    """Intersections of the full lines / circles carrying two sketch curves."""
+    if not _is_round(a) and not _is_round(b):
+        (x1, y1), (x2, y2) = a["start_at"], a["end_at"]
+        (x3, y3), (x4, y4) = b["start_at"], b["end_at"]
+        den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+        if abs(den) < 1e-15:
+            return []
+        t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
+        return [(x1 + t * (x2 - x1), y1 + t * (y2 - y1))]
+    if _is_round(a) and not _is_round(b):
+        a, b = b, a
+    if not _is_round(a):                       # line a, circle b
+        p, q = a["start_at"], a["end_at"]
+        o, r = b["center_at"], _radius(b)
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        fx, fy = p[0] - o[0], p[1] - o[1]
+        A = dx * dx + dy * dy
+        B = 2 * (fx * dx + fy * dy)
+        C = fx * fx + fy * fy - r * r
+        disc = B * B - 4 * A * C
+        if A < 1e-18 or disc < -1e-12:
+            return []
+        disc = math.sqrt(max(disc, 0.0))
+        return [(p[0] + t * dx, p[1] + t * dy) for t in ((-B - disc) / (2 * A), (-B + disc) / (2 * A))]
+    o1, r1, o2, r2 = a["center_at"], _radius(a), b["center_at"], _radius(b)
+    d = math.dist(o1, o2)
+    if d < 1e-12 or d > r1 + r2 + 1e-9 or d < abs(r1 - r2) - 1e-9:
+        return []
+    m = (d * d + r1 * r1 - r2 * r2) / (2 * d)
+    h = math.sqrt(max(r1 * r1 - m * m, 0.0))
+    ux, uy = (o2[0] - o1[0]) / d, (o2[1] - o1[1]) / d
+    bx, by = o1[0] + m * ux, o1[1] + m * uy
+    return [(bx - h * uy, by + h * ux), (bx + h * uy, by - h * ux)]
+
+
+def _profile_poly(ids, curves, n=16, area=None):
+    """A SolidCraft profile loop (curve ids, in loop order) as a 2D polygon.
+    A profile may use only part of a curve, so each curve is cut between its
+    junctions with its neighbours in the loop; for a piece of a full circle
+    the way round is the one that gives the profile's `area`."""
+    cs = [curves.get(i) for i in ids]
+    if not cs or any(c is None or ("start_at" not in c and c.get("type") != "circle")
+                     for c in cs):
+        return None
+    if len(cs) == 1:
+        c = cs[0]
+        if not _is_round(c):
+            return None
+        o, r = c["center_at"], _radius(c)
+        return [(o[0] + r * math.cos(2 * math.pi * k / (4 * n)),
+                 o[1] + r * math.sin(2 * math.pi * k / (4 * n))) for k in range(4 * n)]
+    m = len(cs)
+    junction = []
+    for i in range(m):
+        a, b = cs[i], cs[(i + 1) % m]
+        cand = [tuple(c[k]) for c in (a, b) for k in ("start_at", "end_at") if c.get(k)]
+        cand += _crossings(a, b)
+        cand = [p for p in cand if _on_curve(p, a) and _on_curve(p, b)]
+        if not cand:
+            return None
+        if junction and len(cand) > 1:
+            cand.sort(key=lambda p: -math.dist(p, junction[-1]))
+        junction.append(cand[0])
+    free = [i for i in range(m) if cs[(i + 1) % m].get("type") == "circle"]
+    best = None
+    for mask in range(1 << min(len(free), 6)):
+        pts = []
+        for i in range(m):
+            c = cs[(i + 1) % m]
+            p0, p1 = junction[i], junction[(i + 1) % m]
+            if not _is_round(c):
+                pts.append(p0)
+                continue
+            o, r = c["center_at"], _radius(c)
+            u0 = math.atan2(p0[1] - o[1], p0[0] - o[0])
+            u1 = math.atan2(p1[1] - o[1], p1[0] - o[0])
+            ccw = u1 - u0
+            while ccw <= 1e-12:
+                ccw += 2 * math.pi
+            if c.get("type") == "circle":
+                k = free.index(i)
+                sweep = ccw if not (mask >> k) & 1 else ccw - 2 * math.pi
+            else:
+                sweep = ccw if _arc_has(c, u0 + ccw / 2) else ccw - 2 * math.pi
+            pts += [(o[0] + r * math.cos(u0 + sweep * k / n),
+                     o[1] + r * math.sin(u0 + sweep * k / n)) for k in range(n)]
+        if area is None or not free:
+            return pts
+        err = abs(_polys_area([pts]) - area)
+        if best is None or err < best[0]:
+            best = (err, pts)
+    return best[1] if best else None
+
+
 def _body_polys(body, to2, n=24):
     out = []
     for f in body.faces:
@@ -165,6 +317,9 @@ class Replay:
         self.work_planes = {}       # feature eid -> plane name
         self.mirror_plane = {}      # mirror eid -> (n, d)
         self.final_planes, self.final_cyls = self._final_geometry()
+        self.param_renames = []     # (solidcraft param, Fusion name)
+        self.fusion_sketches = set()  # sketch ids drawn from Fusion's entities
+        self.emitters = {}            # sketch id -> SketchEmitter (id maps)
 
     # -- final geometry ------------------------------------------------------
     def _final_geometry(self):
@@ -309,15 +464,37 @@ class Replay:
 
     def sketch(self, f):
         sid = f.sketch
+        fsk = (self.D.sketches or {}).get(sid)
+        if fsk is not None and fsk.curves:
+            n = SD.normal(fsk)
+            dd = dot(n, SD.to_world(fsk, (0.0, 0.0)))
+            if sid in self.sketch_plane:
+                cn, cd = self.sketch_plane[sid]
+                if abs(abs(dot(cn, n)) - 1) > 1e-6 or abs(dot(cn, n) * cd - dd) > TOL:
+                    self.rep["warnings"].append(f"{f.name}: sketch plane differs from cache")
+            self.sketch_plane[sid] = (n, dd)
         if sid not in self.sketch_plane:
             self.rep["warnings"].append(f"{f.name}: no cached profile; sketch skipped")
             return
         n, dd = self.sketch_plane[sid]
         name = f.name
         pt, body, idx = self.coplanar_face(n, dd, same_normal=True, with_index=True)
+        named = {((0, 0, 1), (1, 0, 0), (0, 1, 0)): "XY", ((0, 1, 0), (1, 0, 0), (0, 0, -1)): "XZ",
+                 ((1, 0, 0), (0, 1, 0), (0, 0, 1)): "YZ"}
         if pt is not None:
             self.d.cmd.sketch.create(plane={"face": list(pt), "body": body, "index": idx},
                                      name=name, project_edges=False)
+        elif fsk is not None:
+            ex, ey = SD.axes(fsk)
+            key = (tuple(round(x) for x in n), tuple(round(x) for x in ex),
+                   tuple(round(x) for x in ey))
+            exact = all(abs(a - round(a)) < 1e-12 for a in n + ex + ey)
+            o = SD.to_world(fsk, (0.0, 0.0))
+            if exact and key in named and norm(o) < 1e-9:
+                self.d.cmd.sketch.create(plane=named[key], name=name)
+            else:
+                self.d.cmd.sketch.create(plane={"origin": list(o), "x_dir": list(ex),
+                                                "y_dir": list(ey)}, name=name)
         elif abs(abs(n[2]) - 1) < 1e-9 and abs(dd) < TOL and n[2] > 0:
             self.d.cmd.sketch.create(plane="XY", name=name)
         else:
@@ -330,21 +507,28 @@ class Replay:
         pl = self.d.cmd.timeline.inspect(feature=name)["definition"]["plane"]
         if isinstance(pl, dict) and "plane" in pl:
             pl = pl["plane"]
+        std = {"XY": ((1, 0, 0), (0, 1, 0)), "XZ": ((1, 0, 0), (0, 0, -1)),
+               "YZ": ((0, 1, 0), (0, 0, 1))}
         if isinstance(pl, dict) and "x_dir" in pl:
             fr = Frame(pl.get("origin", (0, 0, 0)), pl["x_dir"], pl["y_dir"])
+        elif isinstance(pl, (str, dict)) and str(
+                pl.get("name") if isinstance(pl, dict) else pl).upper() in std:
+            fr = Frame((0, 0, 0), *std[str(pl.get("name") if isinstance(pl, dict) else pl).upper()])
         else:
+            if pl not in (None, "XY"):
+                self.rep["warnings"].append(f"{name}: sketch frame {pl!r} not read; XY assumed")
             fr = Frame((0, 0, 0), (1, 0, 0), (0, 1, 0))
         self.sketch_name[sid] = name
         self.sketch_frame[sid] = fr
 
-        # curves: Fusion's region set for this sketch (else the profile)
+        # Fusion's region set for this sketch (profile seeds for its extrudes)
         regs = self.sketch_regions.get(sid)
         edges = []
         if regs is not None:
             regions, profile = regs
             rf = self._region_frame(regions, profile, n, dd)
             if rf is None:
-                self.rep["warnings"].append(f"{name}: region frame not matched; drawing profile")
+                self.rep["warnings"].append(f"{name}: region frame not matched; using profile")
                 regs = None
             else:
                 xf = lambda p: rf.to3((p[0], p[1]))   # noqa: E731
@@ -363,6 +547,18 @@ class Replay:
                         for e, _ in lp:
                             edges.append((e, lambda p: p))
                 self.sketch_regions[sid] = [(face, lambda p: p) for face in t.profile.faces]
+
+        if fsk is not None and fsk.curves:
+            # Fusion's own sketch: entities, constraints, dimensions
+            self.fusion_sketches.add(sid)
+            em = SketchEmitter(self.d, fsk, name, fr, self.D.param_names or {}, self.rep)
+            res = em.run()
+            self.emitters[sid] = em
+            self.param_renames += em.renames
+            self.rep["sketches"].append(res)
+            for w in res["warnings"]:
+                self.rep["warnings"].append(f"{name}: {w}")
+            return
         seen = set()
         nlines = narcs = 0
         for e, xf in edges:
@@ -398,6 +594,47 @@ class Replay:
         self.d.cmd.sketch.solve()
         self.rep["sketches"].append({"name": name, "lines": nlines, "arcs": narcs})
 
+    def _profile_seeds(self, sketch, prof2):
+        """Seeds for the SolidCraft profiles that together make Fusion's
+        profile: every profile inside it, when their areas add up to it."""
+        try:
+            ins = self.d.cmd.sketch.inspect(sketch=sketch)
+        except Exception:  # noqa: BLE001
+            return None
+        curves = {c["id"]: c for c in ins.get("curves", [])}
+        want = _polys_area(prof2)
+        picked, total = [], 0.0
+        shapes = []                          # (profile, polygons or None)
+        for pr in ins.get("profiles", []):
+            area = pr.get("area_mm2", 0.0)
+            poly = _profile_poly(pr.get("curves", []), curves, area=area)
+            if poly and not pr.get("holes") and \
+                    abs(_polys_area([poly]) - area) > max(5e-3 * area, 1e-4):
+                poly = None                  # the curve list is not one clean loop
+            polys = [poly] if poly else None
+            for h in (pr.get("holes") or []) if polys else []:
+                hp = _profile_poly(h if isinstance(h, list) else h.get("curves", []), curves)
+                if hp:
+                    polys.append(hp)
+            shapes.append((pr, polys))
+        for pr, polys in shapes:
+            c = pr.get("centroid_sketch")
+            if polys:
+                ip = tuple(c) if c and _pip(c, polys) else _interior_point(polys)
+            else:
+                # its centroid, if no other (understood) profile holds it
+                ip = tuple(c) if c else None
+                if ip is not None and any(q and q is not polys and _pip(ip, q)
+                                          for _, q in shapes):
+                    return None
+            if ip is None or not _pip(ip, prof2):
+                continue
+            picked.append(list(ip))
+            total += pr.get("area_mm2", 0.0)
+        if picked and abs(total - want) <= max(2e-3 * want, 1e-4):
+            return picked
+        return None
+
     # -- extrude ---------------------------------------------------------------
     def extrude(self, f):
         t = self.tool_of.get(f.eid)
@@ -425,6 +662,10 @@ class Replay:
         if not seeds:
             ip = _interior_point(prof2)
             seeds = [list(ip)] if ip else []
+        if sid in self.fusion_sketches:
+            better = self._profile_seeds(self.sketch_name[sid], prof2)
+            if better:
+                seeds = better
         kw = {"sketch": self.sketch_name[sid], "profiles": [{"point": p} for p in seeds],
               "direction": direction, "name": f.name}
         expr = f.params.get("AlongDistance")
@@ -729,6 +970,51 @@ class Replay:
                     self.rep["warnings"].append(f"{f.name}: unsupported feature type")
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"{f.name}: {e}")
+        self.rename_params()
+
+    def rename_params(self):
+        """Give SolidCraft's dimension parameters Fusion's names (d1, d2, ...),
+        moving any SolidCraft parameter that already holds such a name aside."""
+        # feature parameters: SolidCraft's (feature, input) -> Fusion's role tag
+        roles = {"Distance": ("AlongDistance", "Distance", "Distance 1"),
+                 "Radius": ("Radius",), "Distance 2": ("Distance 2",)}
+        by_name = {f.name: f for f in self.D.features}
+        try:
+            plist = self.d.cmd.parameters.list().get("parameters", [])
+        except Exception:  # noqa: BLE001
+            plist = []
+        for p in plist:
+            f = by_name.get(p.get("feature"))
+            if f is None or p.get("source") != "feature":
+                continue
+            for tag in roles.get(p.get("input"), ()):
+                if tag in f.param_names:
+                    self.param_renames.append((p["name"], f.param_names[tag]))
+                    break
+        want = dict(self.param_renames)
+        if not want:
+            return
+        try:
+            have = [p["name"] for p in self.d.cmd.parameters.list().get("parameters", [])]
+        except Exception:  # noqa: BLE001
+            have = []
+        targets = set(want.values())
+        taken = set(have)
+        for nm in have:
+            if nm in targets and nm not in want:
+                k = 1
+                while f"sc_{nm}_{k}" in taken:
+                    k += 1
+                self.d.cmd.parameters.change(name=nm, new_name=f"sc_{nm}_{k}")
+                taken.add(f"sc_{nm}_{k}")
+        tmp = {}
+        for src, dst in want.items():
+            t = f"tmp_{dst}"
+            self.d.cmd.parameters.change(name=src, new_name=t)
+            tmp[t] = dst
+        for t, dst in tmp.items():
+            self.d.cmd.parameters.change(name=t, new_name=dst)
+        self.rep["renamed_parameters"] = len(tmp)
 
 
 def _split_top(name, sep="|"):

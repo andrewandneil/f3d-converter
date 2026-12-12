@@ -51,6 +51,7 @@ class Feature:
     creates: str | None = None
     sketch: int | None = None         # sketch entity id (extrudes; sketch itself)
     face_ref: bool = False            # references a model face (mirror plane)
+    param_names: dict = field(default_factory=dict)  # role tag -> Fusion name (d32)
 
     @property
     def name(self):
@@ -354,6 +355,8 @@ class Design:
     bodies: dict          # guid -> name
     cache: Cache | None
     params: list          # user parameters [(name, expr)]
+    sketches: dict = None  # sketch id -> sketchdb.Sketch (entities, constraints, dims)
+    param_names: dict = None  # parameter entity id -> name (d1.., user names)
 
 
 def load(path: str) -> Design:
@@ -363,7 +366,38 @@ def load(path: str) -> Design:
     feats, sids, bodies = parse_features(bulk)
     params = [(p.name, p.expression) for p in
               _user_params(bulk)]
-    return Design(path, feats, sids, bodies, load_cache(path), params)
+    from . import sketchdb
+    try:
+        sketches = sketchdb.load_sketches(bulk, sids)
+    except Exception:  # noqa: BLE001 - sketches then come from the BRep cache
+        sketches = {}
+    try:
+        table = N.find_parameter_table(bulk)[0]
+        pnames = {p.entity_id: p.name for p in table}
+    except Exception:  # noqa: BLE001
+        pnames = {}
+    _bind_feature_params(bulk, feats, sketches, pnames)
+    return Design(path, feats, sids, bodies, load_cache(path), params, sketches, pnames)
+
+
+def _bind_feature_params(bulk, feats, sketches, pnames):
+    """Each feature parameter (dN) is referenced last from inside its feature's
+    record; its role tag (AlongDistance, Radius, ...) is the string before dN."""
+    from . import neutron as N
+    tags = N.extract_dimension_expressions(bulk)
+    dims = {dm.id + 1 for sk in sketches.values() for dm in sk.dimensions}
+    spans = [f for f in feats if f.offset >= 0]
+    for pid, name in pnames.items():
+        if pid in dims or not re.fullmatch(r"d\d+", name):
+            continue
+        pat = b"\x01" + struct.pack("<Q", pid)
+        last = bulk.rfind(pat)
+        if last < 0:
+            continue
+        owner = next((f for f in spans if f.offset <= last < f.end), None)
+        tag = (tags.get(name) or {}).get("expression")
+        if owner is not None and tag:
+            owner.param_names.setdefault(tag, name)
 
 
 def _user_params(bulk):

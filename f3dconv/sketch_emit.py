@@ -1,0 +1,361 @@
+"""Rebuild a decoded Fusion sketch in SolidCraft: its points, lines, arcs and
+circles (construction and projected kept), then its geometric constraints and
+its dimensions, each dimension driven by Fusion's own expression and its
+parameter renamed to Fusion's (d1, d2, ...)."""
+from __future__ import annotations
+
+import math
+import re
+
+from . import sketchdb as S
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+class SketchEmitter:
+    def __init__(self, d, sk: S.Sketch, name: str, frame, param_names: dict, report: dict):
+        """`frame` maps world (mm) -> SolidCraft sketch coords via .to2."""
+        self.d = d
+        self.sk = sk
+        self.name = name
+        self.fr = frame
+        self.pnames = param_names
+        self.rep = report
+        self.pt = {}            # fusion point id -> SolidCraft point ref
+        self.cv = {}            # fusion curve id -> SolidCraft curve id
+        self.renames = []       # (solidcraft param, fusion name)
+        # how Fusion's local axes land in SolidCraft's sketch
+        ex, ey = S.axes(sk)
+        o2 = self.fr.to2(S.to_world(sk, (0.0, 0.0)))
+        x2 = self.fr.to2(S.to_world(sk, (1.0, 0.0)))
+        y2 = self.fr.to2(S.to_world(sk, (0.0, 1.0)))
+        self.ux = (x2[0] - o2[0], x2[1] - o2[1])
+        self.uy = (y2[0] - o2[0], y2[1] - o2[1])
+        self.mirrored = self.ux[0] * self.uy[1] - self.ux[1] * self.uy[0] < 0
+        self.origin2 = o2
+        self.warn = []
+        self.fixed = set()      # SolidCraft ids that are fixed or linked projections
+        self.linked = 0
+
+    # -- coordinates -----------------------------------------------------------
+    def xy(self, local):
+        p = self.fr.to2(S.to_world(self.sk, local))
+        return [round(p[0], 9), round(p[1], 9)]
+
+    def ref(self, pid):
+        """An existing SolidCraft point ref, or coordinates for a new point."""
+        if pid in self.pt:
+            return self.pt[pid]
+        return self.xy(self.sk.points[pid].xy)
+
+    def _created_point(self, pid, ref):
+        if pid is not None and pid not in self.pt:
+            self.pt[pid] = ref
+
+    # -- geometry --------------------------------------------------------------
+    def draw(self):
+        sk = self.sk
+        # the projected origin is SolidCraft's origin when the frames share it
+        for p in sk.points.values():
+            if p.origin and math.hypot(*self.xy(p.xy)) < 1e-7:
+                self.pt[p.id] = "origin"
+        cmd = self.d.cmd.sketch
+        order = sorted(sk.curves.values(), key=lambda c: c.id)
+        for c in order:
+            if c.projected and self._project_curve(c):
+                continue
+            try:
+                if c.kind == "line":
+                    if c.start is None or c.end is None:
+                        self.warn.append(f"line {c.id}: endpoints not resolved")
+                        continue
+                    r = cmd.line(points=[self.ref(c.start), self.ref(c.end)],
+                                 construction=c.construction or None,
+                                 infer=False, connect=False)
+                    cid = r["created"]["curves"][0]
+                    self._created_point(c.start, f"{cid}.start")
+                    self._created_point(c.end, f"{cid}.end")
+                elif c.kind == "circle":
+                    r = cmd.circle.center(center=self.ref(c.center), radius=round(c.radius, 9),
+                                          construction=c.construction or None, connect=False)
+                    cid = r["created"]["curves"][0]
+                    self._created_point(c.center, f"{cid}.center")
+                else:
+                    # Fusion arcs run counter-clockwise about +local z
+                    ccw = (c.nz > 0) != self.mirrored
+                    a, b = (c.start, c.end) if ccw else (c.end, c.start)
+                    r = cmd.arc.center_point(center=self.ref(c.center), start=self.ref(a),
+                                             end=self.ref(b),
+                                             construction=c.construction or None,
+                                             connect=False)
+                    cid = r["created"]["curves"][0]
+                    self._created_point(c.center, f"{cid}.center")
+                    self._created_point(a, f"{cid}.start")
+                    self._created_point(b, f"{cid}.end")
+                self.cv[c.id] = cid
+            except Exception as e:  # noqa: BLE001
+                self.warn.append(f"{c.kind} {c.id}: {str(e)[:160]}")
+        # points no curve uses (sketch points, the origin elsewhere)
+        for p in sk.points.values():
+            if p.id in self.pt:
+                continue
+            if p.projected and self._project_point(p):
+                continue
+            try:
+                r = cmd.point(point=self.xy(p.xy), connect=False)
+                self.pt[p.id] = r["created"]["points"][0]
+                if p.origin:
+                    cmd.constraint.fix(entity=self.pt[p.id], fixed=True)
+            except Exception as e:  # noqa: BLE001
+                self.warn.append(f"point {p.id}: {str(e)[:160]}")
+        # projected (reference) curves and points are fixed, as Fusion's are
+        proj = [self.cv[c.id] for c in order if c.projected and c.id in self.cv
+                and self.cv[c.id] not in self.fixed]
+        used = {i for c in order if c.projected for i in (c.start, c.end, c.center)}
+        proj += [self.pt[p.id] for p in sk.points.values()
+                 if p.projected and p.id not in used and p.id in self.pt
+                 and self.pt[p.id] not in self.fixed
+                 and self.pt[p.id] != "origin" and "." not in self.pt[p.id]]
+        self.fixed.update(proj)
+        for c in order:
+            if c.projected and c.id in self.cv:
+                cid = self.cv[c.id]
+                self.fixed.update(f"{cid}.{k}" for k in ("start", "end", "center"))
+        if proj:
+            try:
+                cmd.constraint.fix(entities=proj, fixed=True)
+            except Exception as e:  # noqa: BLE001
+                self.warn.append(f"fix projected: {str(e)[:160]}")
+
+    # -- projected geometry ----------------------------------------------------
+    def _project(self, ref):
+        """sketch.project with a projection link; names the body when the
+        pick lies on several (the first existing one is Fusion's source)."""
+        cmd = self.d.cmd.sketch
+        try:
+            return cmd.project(refs=[ref], projection_link=True)
+        except Exception as e:  # noqa: BLE001
+            m = re.search(r"of \d+ bodies, (.+?): name", str(e))
+            if not m:
+                return None
+            for body in re.split(r", | and ", m.group(1)):
+                try:
+                    return cmd.project(refs=[dict(ref, body=body.strip())],
+                                       projection_link=True)
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+
+    def _undo_projection(self, r):
+        made = (r.get("created") or {})
+        ids = list(made.get("curves", [])) + list(made.get("points", []))
+        if ids:
+            try:
+                self.d.cmd.sketch.delete(entities=ids)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _project_curve(self, c):
+        """A projected Fusion curve as a linked projection of the model edge
+        under it; False (nothing left behind) if that edge is not Fusion's."""
+        if c.kind == "line":
+            if c.start is None or c.end is None:
+                return False
+            a, b = self.sk.points[c.start].xy, self.sk.points[c.end].xy
+            mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            want = {c.start: self.xy(a), c.end: self.xy(b)}
+        else:
+            if c.kind == "circle":
+                t = c.a0 + math.pi / 3
+            else:
+                t = c.a0 + c.sweep / 2
+            mid = S.arc_point(c, t)
+            want = {}
+            if c.start is not None:
+                want[c.start] = self.xy(self.sk.points[c.start].xy)
+            if c.end is not None and c.end != c.start:
+                want[c.end] = self.xy(self.sk.points[c.end].xy)
+        r = self._project({"edge": [round(v, 9) for v in S.to_world(self.sk, mid)]})
+        if r is None:
+            return False
+        made = r.get("created") or {}
+        curves = made.get("curves", [])
+        if len(curves) != 1:
+            self._undo_projection(r)
+            return False
+        cid = curves[0]
+        info = next((x for x in self.d.cmd.sketch.inspect(sketch=self.name)["curves"]
+                     if x["id"] == cid), None)
+        ends = [] if info is None else [(info.get(k), info.get(k + "_at"))
+                                        for k in ("start", "end") if info.get(k)]
+        got = {}
+        for fid, xy in want.items():
+            hit = next((pid for pid, at in ends if at and math.dist(at, xy) < 1e-6), None)
+            if hit is None:
+                self._undo_projection(r)
+                return False
+            got[fid] = hit
+        if c.kind != "line" and info is not None:
+            if abs(info.get("radius", c.radius) - c.radius) > 1e-6:
+                self._undo_projection(r)
+                return False
+        self.cv[c.id] = cid
+        for fid, pid in got.items():
+            if fid not in self.pt:
+                self.pt[fid] = pid
+        self.fixed.add(cid)
+        self.fixed.update(got.values())
+        self.fixed.update(f"{cid}.{k}" for k in ("start", "end", "center"))
+        self.linked += 1
+        return True
+
+    def _project_point(self, p):
+        r = self._project({"vertex": [round(v, 9) for v in S.to_world(self.sk, p.xy)]})
+        if r is None:
+            return False
+        pts = (r.get("created") or {}).get("points", [])
+        if len(pts) != 1 or (r.get("created") or {}).get("curves"):
+            self._undo_projection(r)
+            return False
+        self.pt[p.id] = pts[0]
+        self.fixed.add(pts[0])
+        self.linked += 1
+        return True
+
+    # -- constraints -----------------------------------------------------------
+    def _op(self, i):
+        if i in self.cv:
+            return self.cv[i]
+        if i in self.pt:
+            return self.pt[i]
+        return None
+
+    def _hv(self, kind):
+        """Fusion's horizontal / vertical in SolidCraft's sketch axes."""
+        u = self.ux if kind == "horizontal" else self.uy
+        if abs(u[1]) < 1e-9:
+            return "horizontal"
+        if abs(u[0]) < 1e-9:
+            return "vertical"
+        return None
+
+    def constraints(self):
+        cmd = self.d.cmd.sketch.constraint
+        made = 0
+        for k in self.sk.constraints:
+            ops = [self._op(i) for i in k.refs]
+            if any(o is None for o in ops):
+                self.warn.append(f"constraint {k.id} ({k.kind}): operand not drawn")
+                continue
+            kinds = ["P" if i in self.sk.points else self.sk.curves[i].kind[0].upper()
+                     for i in k.refs]
+            if all(o in self.fixed or o == "origin" for o in ops):
+                continue                     # already held by the model / fixed
+            try:
+                if k.kind == "coincident":
+                    if kinds.count("P") == 2 and ops[0] == ops[1]:
+                        continue                     # already one point
+                    if "P" in kinds:
+                        pi = kinds.index("P")
+                        cmd.coincident(a=ops[pi], b=ops[1 - pi])
+                    else:
+                        cmd.coincident(a=ops[0], b=ops[1])
+                elif k.kind in ("horizontal", "vertical"):
+                    hv = self._hv(k.kind)
+                    if hv is None:
+                        self.warn.append(f"constraint {k.id}: {k.kind} axis not aligned")
+                        continue
+                    if len(ops) == 1:
+                        getattr(cmd, hv)(line=ops[0])
+                    else:
+                        getattr(cmd, hv)(points=ops)
+                elif k.kind == "midpoint":
+                    pi = kinds.index("P")
+                    cmd.midpoint(point=ops[pi], line=ops[1 - pi])
+                elif k.kind == "concentric":
+                    cmd.concentric(a=ops[0], b=ops[1])
+                elif k.kind in ("parallel", "perpendicular", "collinear", "tangent"):
+                    getattr(cmd, k.kind)(a=ops[0], b=ops[1])
+                elif k.kind == "equal":
+                    cmd.equal(a=ops[0], b=ops[1])
+                elif k.kind == "symmetry":
+                    cmd.symmetry(a=ops[0], b=ops[1], line=ops[2])
+                else:
+                    self.warn.append(f"constraint {k.id}: type {k.kind} not mapped")
+                    continue
+                made += 1
+            except Exception as e:  # noqa: BLE001
+                self.warn.append(f"constraint {k.id} ({k.kind} {kinds}): {str(e)[:140]}")
+        return made
+
+    # -- dimensions ------------------------------------------------------------
+    def dimensions(self):
+        cmd = self.d.cmd.sketch
+        made = 0
+        for dm in self.sk.dimensions:
+            ops = [self._op(i) for i in dm.refs]
+            if not ops or any(o is None for o in ops):
+                self.warn.append(f"dimension {dm.id}: operand not drawn")
+                continue
+            expr = dm.text or None
+            kw = {"entities": ops, "value": expr}
+            if dm.kind == "diameter":
+                kw["type"] = "diameter"
+            elif dm.kind == "radius":
+                kw["type"] = "radius"
+            elif dm.kind == "angular":
+                kw["type"] = "angle"
+            else:
+                kw["type"] = self._linear_type(dm)
+            try:
+                r = cmd.dimension(**kw)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    r = cmd.dimension(**kw, if_redundant="driven")
+                    self.warn.append(f"dimension {dm.id}: placed as driven ({str(e)[:80]})")
+                except Exception as e2:  # noqa: BLE001
+                    self.warn.append(f"dimension {dm.id} {kw}: {str(e2)[:160]}")
+                    continue
+            made += 1
+            fname = self.pnames.get(dm.param) or self.pnames.get(dm.id + 1) \
+                or self.pnames.get(dm.id)
+            if r.get("param") and fname:
+                self.renames.append((r["param"], fname))
+        return made
+
+    def _linear_type(self, dm):
+        """Aligned unless the value only matches the run along one axis."""
+        pts = [self.sk.points[i].xy for i in dm.refs if i in self.sk.points]
+        if len(pts) != 2:
+            return "distance"
+        dx = abs(pts[0][0] - pts[1][0])
+        dy = abs(pts[0][1] - pts[1][1])
+        dist = math.hypot(dx, dy)
+        if dx > 1e-7 and dy > 1e-7:
+            try:
+                v = float(dm.text.split()[0])
+            except (ValueError, IndexError):
+                return "distance"
+            axis = None
+            if abs(v - dx) < 1e-6 and abs(v - dist) > 1e-6:
+                axis = "horizontal"
+            elif abs(v - dy) < 1e-6 and abs(v - dist) > 1e-6:
+                axis = "vertical"
+            if axis:
+                return self._hv(axis) or "distance"
+        return "distance"
+
+    def run(self):
+        self.draw()
+        nc = self.constraints()
+        nd = self.dimensions()
+        try:
+            s = self.d.cmd.sketch.solve()
+        except Exception as e:  # noqa: BLE001
+            s = {"status": f"error {e}"}
+        return {"name": self.name, "curves": len(self.cv), "points": len(self.pt),
+                "projected_linked": self.linked,
+                "constraints": nc, "dimensions": nd, "dof": s.get("dof"),
+                "status": s.get("status"), "warnings": self.warn}
