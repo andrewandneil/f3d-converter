@@ -125,20 +125,71 @@ def _arc_eval(e):
     return e.start, at((t0 + t1) / 2), e.end, c.point, r, False
 
 
-def _joint_over(X, d, ends, r):
-    """How far a round's tool runs on past its end X (d: the edge's
-    direction there, pointing out of the edge) where another picked edge
-    goes on, to take up the flat end that edge's own round leaves: 0 at a
-    free end."""
+def _joined(picks, ends):
+    """Whether any two of the picked edges meet (a chain of rounds)."""
+    pts = [p for a, b, m in ends for p in (a, b)]
+    return any(norm(sub(pts[i], pts[j])) < 1e-4
+               for i in range(len(pts)) for j in range(i + 1, len(pts)) if i // 2 != j // 2)
+
+
+def _flip_seg(sg):
+    return (sg[0], sg[2], sg[1], sg[3], sg[4], sg[5])
+
+
+def _seg_normal(sg, P):
+    """The wall's outward normal at P of a chain segment."""
+    if sg[0] == "line":
+        return sg[4]
+    (cc, _), nm = sg[5], sg[4]
+    m = sg[3]
+    ax = unit(cross(sub(m, cc), sub(P, cc))) if norm(cross(sub(m, cc), sub(P, cc))) > 1e-12 \
+        else None
+    w = sub(P, cc)
+    if ax is not None:
+        w = sub(w, mul(ax, dot(w, ax)))
+    rad = unit(w)
+    # outward as at the mid: same sense relative to the radial direction
+    mr = unit(sub(m, cc))
+    return rad if dot(nm, mr) > 0 else mul(rad, -1)
+
+
+def _extend_seg(sg, L, at_start):
+    """The segment run on by L past its start or end (along its line or
+    circle)."""
+    kind, a, b, m, nw, cyl = sg
+    if kind == "line":
+        d = unit(sub(b, a))
+        return (kind, sub(a, mul(d, L)), b, m, nw, cyl) if at_start else \
+            (kind, a, add(b, mul(d, L)), m, nw, cyl)
+    cc, R = cyl
+    # rotate the end about the circle's axis by L/R
+    u, v = sub(a, cc), sub(b, cc)
+    ax = unit(cross(sub(m, cc), sub(b, cc))) if not at_start else unit(cross(sub(a, cc), sub(m, cc)))
+    th = min(L / max(R, 1e-9), 0.6)
+
+    def rot(w, ang):
+        return add(add(mul(w, math.cos(ang)), mul(cross(ax, w), math.sin(ang))),
+                   mul(ax, dot(ax, w) * (1 - math.cos(ang))))
+    if at_start:
+        na = add(cc, rot(u, -th))
+        # a new mid between the new start and the end
+        return (kind, na, b, add(cc, rot(u, _ang(u, sub(b, cc), ax) / 2 - th / 2)), nw, cyl)
+    nb = add(cc, rot(v, th))
+    return (kind, a, nb, add(cc, rot(u, (_ang(u, v, ax) + th) / 2)), nw, cyl)
+
+
+def _ang(u, v, ax):
+    a = math.atan2(dot(cross(u, v), ax), dot(u, v))
+    return a if a >= 0 else a + 2 * math.pi
+
+
+def _joint_dir(X, ends):
+    """The direction into the picked edge that goes on from X, if any."""
     for a, b, m in ends:
         for P, Q in ((a, b), (b, a)):
             if norm(sub(P, X)) < 1e-4 and norm(sub(Q, X)) > 1e-4:
-                g = _edge_tangent(P, Q, m)    # into the other edge
-                ang = math.acos(max(-1.0, min(1.0, dot(d, g))))
-                if ang < 1e-4:                # it goes on smoothly
-                    return 0.0
-                return r * math.tan(min(ang, 1.2)) + 0.01
-    return 0.0
+                return _edge_tangent(P, Q, m)
+    return None
 
 
 def _edge_tangent(P, Q, m):
@@ -1881,6 +1932,12 @@ class Replay:
             # Fusion's references name every edge of the round: no tangent
             # propagation here, so one refused edge does not take the rest
             one = {"radius": rad, "tangent_chain": False}
+            ends0 = self._edge_ends(picks)
+            if _joined(picks, ends0) and self._fillet_past_ends(f.name, picks, rad):
+                self.rep["features"].append(f.name)
+                self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q]
+                                                            for q in picks]
+                return
             ok = [p for p in picks if self._dry("solid.fillet", {"edges": [p], **one})]
             while ok and not self._dry("solid.fillet", {"edges": ok, **one}):
                 ok.pop()
@@ -1894,6 +1951,19 @@ class Replay:
                 raise
             names = iter([f.name] + [f"{f.name} ({i})" for i in range(2, 99)])
             k = 0
+            # every edge Fusion rounds as SolidCraft cannot: all of them as one
+            # tool, each piece ending on the mitre with the next, so the rounds
+            # meet as Fusion's do
+            whole = [(p, self._fillet_shape(p, r, ends) or self._fillet_arc_shape(p, r, ends))
+                     for p in picks] if ok and _joined(picks, ends) else plans
+            if ok and whole is not plans and all(pl for _, pl in whole) and \
+                    (self._round_chain(f.name, picks, ends, rad) or
+                     self._round_all(f.name, whole, rad)):
+                ok, plans, k = [], [], len(whole)
+                self.rep["warnings"].append(
+                    f"{f.name}: SolidCraft cannot round {len(rest)} of its {len(picks)} edges "
+                    f"(Fusion's ball rolls past a short face); all built as Fusion's exact "
+                    f"round, profiles cut along the edges")
             if ok:
                 self.d.cmd.solid.fillet(edges=ok, radius=rad, tangent_chain=False,
                                         name=next(names))
@@ -2013,24 +2083,39 @@ class Replay:
         if lo > hi:
             a, b, lo, hi = b, a, hi, lo
         others = [x for x in ends if norm(sub(x[2], tuple(e["mid"]))) > 1e-6]
-        ja, jb = _joint_over(a, mul(ax, -1), others, r), _joint_over(b, ax, others, r)
-        # a free end: where only air lies past it the tool runs on a little,
-        # so its end face does not lie on the body's face there
-        w = unit(add(us[0], us[1]))
-        cn = add(o, mul(w, r * (1 + 1 / max(0.2, math.sqrt((1 + dot(us[0], us[1])) / 2))) / 2))
-        probes = [add(cn, mul(ax, lo - 0.05)), add(cn, mul(ax, hi + 0.05))]
-        try:
-            cls = [x["class"] for x in self.d.cmd.inspect.classify_points(
-                body=body, points=[list(q) for q in probes])["results"]]
-        except Exception:  # noqa: BLE001
-            cls = ["inside", "inside"]
-        if not ja and cls[0] == "outside":
-            ja = 0.05
-        if not jb and cls[1] == "outside":
-            jb = 0.05
-        lo -= ja
-        hi += jb
-        return (o, ax, us[0], us[1], convex[0], lo, hi, body)
+        span = (lo, hi)
+        pa = self._round_end(body, a, mul(ax, -1), others, (f1, f2))
+        pb = self._round_end(body, b, ax, others, (f1, f2))
+        return (o, ax, us[0], us[1], convex[0], lo, hi, body, span, pa, pb)
+
+    def _round_end(self, body, X, d, others, own):
+        """The plane a round ends on at its edge's end X (d: out of the edge):
+        where another picked edge goes on, the mitre between the two walls;
+        else the face the edge ends on, if it is flat; else square to d.
+        (point, outward normal)."""
+        g = _joint_dir(X, others)
+        if g is not None:
+            m = add(d, g)
+            if norm(m) < 1e-9:
+                return (X, d)
+            return (X, unit(m))
+        names = {own[0]["name"], own[1]["name"]}
+        faces = {f["name"]: f for f in self.faces(body)}
+        best = None
+        for e in self.edges(body):
+            if norm(sub(tuple(e["start"]), X)) > 1e-4 and norm(sub(tuple(e["end"]), X)) > 1e-4:
+                continue
+            for nm in (_strip_index(x) for x in _split_top(e["name"])):
+                fc = faces.get(nm)
+                if not fc or fc["name"] in names or not fc.get("plane_normal"):
+                    continue
+                n = unit(tuple(fc["plane_normal"]))
+                if abs(dot(sub(tuple(fc["centroid"]), X), n)) > 1e-4:
+                    continue
+                n = n if dot(n, d) > 0 else mul(n, -1)
+                if dot(n, d) > 0.2 and (best is None or dot(n, d) > dot(best, d)):
+                    best = n
+        return (X, best or d)
 
     def _edge_ends(self, picks):
         """The end points of the model edges at the picks."""
@@ -2089,9 +2174,339 @@ class Replay:
         A, B = tuple(e["start"]), tuple(e["end"])
         others = [x for x in ends if norm(sub(x[2], m)) > 1e-6]
         tang = [mul(_edge_tangent(A, B, m), -1), mul(_edge_tangent(B, A, m), -1)]
-        joint = [_joint_over(X, d, others, r) for X, d in zip((A, B), tang)]
-        free = [j == 0.0 for j in joint]
-        return ("arc", c, ax, R, t, side, A, B, free, b, joint)
+        pa = self._round_end(b, A, tang[0], others, (fp, fc))
+        pb = self._round_end(b, B, tang[1], others, (fp, fc))
+        return ("arc", c, ax, R, t, side, A, B, b, pa, pb)
+
+    def _fillet_past_ends(self, name, picks, rad):
+        """SolidCraft will not end a round on a face narrower than the ball.
+        Where a picked chain ends on such a flat face with only air past it,
+        the body is run on past that face for a while (the face extruded),
+        the round is made there natively, and the run-on is cut off again:
+        the round then ends on the face's plane, as Fusion's does. False,
+        with nothing changed, where it does not apply or does not build."""
+        r = _num(rad)
+        es, body = self._chain_edges(picks)
+        if not es:
+            return False
+        ends = [(tuple(e["start"]), tuple(e["end"]), tuple(e["mid"])) for e, _, _ in es]
+        faces = {f["name"]: f for f in self.faces(body)}
+        alle = self.edges(body)
+        runs = []
+        for (e, f1, f2), (a, b, m) in zip(es, ends):
+            others = [x for x in ends if x[2] != m]
+            for X, Y in ((a, b), (b, a)):
+                if _joint_dir(X, others) is not None:
+                    continue
+                d = mul(_edge_tangent(X, Y, m), -1)
+                # the flat face the edge ends on
+                endf = None
+                for e2 in alle:
+                    if norm(sub(tuple(e2["start"]), X)) > 1e-4 and \
+                            norm(sub(tuple(e2["end"]), X)) > 1e-4:
+                        continue
+                    for nm in (_strip_index(x) for x in _split_top(e2["name"])):
+                        fc = faces.get(nm)
+                        if not fc or nm in (f1["name"], f2["name"]) or not fc.get("plane_normal"):
+                            continue
+                        n = unit(tuple(fc["plane_normal"]))
+                        if abs(dot(sub(tuple(fc["centroid"]), X), n)) < 1e-4 and dot(n, d) > 0.2:
+                            endf = (fc, n)
+                if endf is None:
+                    continue
+                fc, n = endf
+                # a point on that face near X, and one just past it
+                into = []
+                for g in (f1, f2):
+                    gn = g.get("plane_normal")
+                    if gn:
+                        w = mul(unit(tuple(gn)), -1)
+                    else:
+                        cy = g.get("cylinder") or {}
+                        if not cy:
+                            continue
+                        cc = tuple(cy["origin"])
+                        cax = unit(tuple(cy["axis"]))
+                        w = unit(sub(sub(X, cc), mul(cax, dot(sub(X, cc), cax))))
+                        # tried a little back along the edge, off the end face
+                        Xb = sub(X, mul(d, 0.05))
+                        w = mul(w, -1) if self._inside(body, add(Xb, mul(w, -0.02))) else w
+                    w = sub(w, mul(n, dot(w, n)))
+                    if norm(w) > 1e-9:
+                        into.append(unit(w))
+                if len(into) < 2:
+                    continue
+                on = add(X, mul(add(into[0], into[1]), 0.02))
+                if self._inside(body, add(on, mul(n, 0.05))):
+                    continue        # material past it: no room to run on
+                pick = on
+                try:
+                    cl = self.d.cmd.inspect.classify_points(
+                        body=body, points=[list(fc["centroid"])])["results"][0]
+                    if cl["class"] == "on" and _strip_index(cl.get("face", "")) == fc["name"]:
+                        pick = tuple(fc["centroid"])
+                except Exception:  # noqa: BLE001
+                    pass
+                runs.append((pick, n))
+        if not runs:
+            return False
+        L = 2 * r + 1
+        cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+        rounds = list(getattr(self, "_rounds", []))
+        try:
+            cutters, joins = [], []
+            for i, (on, n) in enumerate(runs):
+                for role in ("run-on", "run-off"):
+                    bn = f"{name} {role} {i + 1}"
+                    self.d.cmd.solid.extrude(face=list(on), face_body=body,
+                                             distance=f"{L:.9g} mm", direction="positive",
+                                             operation="new_body", body_name=bn,
+                                             name=f"{name} ({role} {i + 1})")
+                    (joins if role == "run-on" else cutters).append(bn)
+            self.d.cmd.solid.combine(target=body, tools=joins, operation="join",
+                                     name=f"{name} (run on)")
+            self.d.cmd.solid.fillet(edges=picks, radius=rad, tangent_chain=False, body=body,
+                                    name=name)
+            self.d.cmd.solid.combine(target=body, tools=cutters, operation="cut",
+                                     name=f"{name} (run off)")
+            self.rep["warnings"].append(
+                f"{name}: SolidCraft will not end a round on a face narrower than its radius; "
+                f"the body is run on past {len(runs)} such end face(s) for the round and "
+                f"cut back after, so the round ends on the face as Fusion's does")
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+            self._rounds = rounds
+            self.rep["warnings"].append(f"{name}: running the body on past its end faces "
+                                        f"did not build ({str(e)[:160]})")
+            return False
+
+    def _inside(self, body, P):
+        try:
+            return self.d.cmd.inspect.classify_points(
+                body=body, points=[list(P)])["results"][0]["class"] == "inside"
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _chain_edges(self, picks):
+        """The model edges at the picks with their two faces:
+        [(edge, face, face)]."""
+        out, body = [], None
+        for b in self.bodies():
+            faces = {f["name"]: f for f in self.faces(b)}
+            for e in self.edges(b):
+                if not any(norm(sub(tuple(e["mid"]), tuple(q))) < 1e-3 for q in picks):
+                    continue
+                fs = [faces.get(_strip_index(x)) for x in _split_top(e["name"])]
+                if len(fs) != 2 or not all(fs) or body not in (None, b):
+                    return None, None
+                out.append((e, fs[0], fs[1]))
+                body = b
+        return (out, body) if len(out) == len(picks) else (None, None)
+
+    def _round_chain(self, name, picks, ends, rad):
+        """A chain of rounds along edges where one flat face (the top) meets
+        walls square to it: the corner the ball takes away, swept along the
+        chain (mitred where the edges meet at an angle, as Fusion's rounds
+        meet), cut back to the faces a free end runs into, and cut from the
+        body. False, with nothing changed, where it does not apply."""
+        r = _num(rad)
+        es, body = self._chain_edges(picks)
+        if not es:
+            return False
+        # the face all of them share, flat
+        common = None
+        for cand in (es[0][1], es[0][2]):
+            if cand.get("plane_normal") and all(cand["name"] in (f1["name"], f2["name"])
+                                                for _, f1, f2 in es):
+                common = cand
+        if common is None:
+            return False
+        t = unit(tuple(common["plane_normal"]))
+        top = dot(tuple(common["centroid"]), t)
+        segs = []
+        for e, f1, f2 in es:
+            w = f2 if f1["name"] == common["name"] else f1
+            a, b, m = tuple(e["start"]), tuple(e["end"]), tuple(e["mid"])
+            if any(abs(dot(P, t) - top) > 1e-6 for P in (a, b, m)):
+                return False
+            if w.get("plane_normal"):
+                nw = unit(tuple(w["plane_normal"]))
+                if abs(dot(nw, t)) > 1e-6:
+                    return False
+                segs.append(("line", a, b, m, nw, None))
+            elif w.get("cylinder"):
+                cy = w["cylinder"]
+                cax = unit(tuple(cy["axis"]))
+                if abs(abs(dot(cax, t)) - 1) > 1e-6:
+                    return False
+                cc = tuple(cy["origin"])
+                # the wall's outward side, from the material's side of the edge
+                rad_m = unit(sub(sub(m, cc), mul(cax, dot(sub(m, cc), cax))))
+                probe = sub(sub(m, mul(rad_m, 0.01)), mul(t, 0.01))
+                try:
+                    inside = self.d.cmd.inspect.classify_points(
+                        body=body, points=[list(probe)])["results"][0]["class"] == "inside"
+                except Exception:  # noqa: BLE001
+                    return False
+                segs.append(("arc", a, b, m, rad_m if inside else mul(rad_m, -1),
+                             (cc, cy["radius"])))
+            else:
+                return False
+        # order them into one chain
+        chain = [segs.pop(0)]
+        while segs:
+            head, tail = chain[0][1], chain[-1][2]
+            for i, sg in enumerate(segs):
+                if norm(sub(sg[1], tail)) < 1e-4:
+                    chain.append(segs.pop(i))
+                    break
+                if norm(sub(sg[2], tail)) < 1e-4:
+                    chain.append(_flip_seg(segs.pop(i)))
+                    break
+                if norm(sub(sg[2], head)) < 1e-4:
+                    chain.insert(0, segs.pop(i))
+                    break
+                if norm(sub(sg[1], head)) < 1e-4:
+                    chain.insert(0, _flip_seg(segs.pop(i)))
+                    break
+            else:
+                return False
+        closed = norm(sub(chain[0][1], chain[-1][2])) < 1e-4
+        cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+        try:
+            self._sweep_round(name, chain, closed, t, r, rad, body, ends)
+            self.rep["features"].append(name)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+            self.rep["warnings"].append(f"{name}: its rounds swept as one failed "
+                                        f"({str(e)[:160]})")
+            return False
+
+    def _sweep_round(self, name, chain, closed, t, r, rad, body, ends):
+        o = chain[0][1]
+        xd = unit(sub(chain[0][3], o)) if chain[0][0] == "line" else \
+            unit(cross(t, (1, 0, 0) if abs(t[0]) < 0.9 else (0, 1, 0)))
+        xd = unit(sub(xd, mul(t, dot(xd, t))))
+        yd = cross(t, xd)
+
+        def to2(P):
+            q = sub(P, o)
+            return [round(dot(q, xd), 9), round(dot(q, yd), 9)]
+        L = 2 * r + 1
+        # the path, run on past free ends
+        pts = []
+        segs = list(chain)
+        if not closed:
+            s0, s1 = segs[0], segs[-1]
+            segs[0] = _extend_seg(s0, L, at_start=True)
+            segs[-1] = _extend_seg(s1 if len(segs) > 1 else segs[0], L, at_start=False)
+        psk = f"{name} path"
+        self._free_name(psk)
+        cmd = self.d.cmd.sketch
+        cmd.create(plane={"origin": list(o), "x_dir": list(xd), "y_dir": list(yd)}, name=psk)
+        ids = []
+        for i, sg in enumerate(segs):
+            st = f"{ids[-1]}.end" if ids else to2(sg[1])
+            en = f"{ids[0]}.start" if closed and i == len(segs) - 1 else to2(sg[2])
+            if sg[0] == "line":
+                cid = cmd.line(points=[st, en], infer=False, connect=False)["created"]["curves"][0]
+            else:
+                cid = cmd.arc.three_point(start=st, through=to2(sg[3]), end=en,
+                                          connect=False)["created"]["curves"][0]
+            ids.append(cid)
+        cmd.finish()
+        # the corner at the path's start, square to it
+        s0 = segs[0]
+        P0 = s0[1]
+        tan0 = _edge_tangent(s0[1], s0[2], s0[3])
+        nw = _seg_normal(s0, P0)
+        Q = sub(sub(P0, mul(nw, r)), mul(t, r))
+        T1, T2 = sub(P0, mul(t, r)), sub(P0, mul(nw, r))
+        ask = f"{name} profile"
+        self._free_name(ask)
+        pxd, pyd = nw, t
+        if dot(cross(pxd, pyd), tan0) < 0:
+            pxd = mul(nw, -1)
+
+        def to2p(P):
+            q = sub(P, P0)
+            return [round(dot(q, pxd), 9), round(dot(q, pyd), 9)]
+        cmd.create(plane={"origin": list(P0), "x_dir": list(pxd), "y_dir": list(pyd)}, name=ask)
+        l1 = cmd.line(points=[to2p(T1), to2p(P0)], infer=False, connect=False)["created"]["curves"][0]
+        l2 = cmd.line(points=[f"{l1}.end", to2p(T2)], infer=False, connect=False)["created"]["curves"][0]
+        q2, a2, b2 = to2p(Q), to2p(T1), to2p(T2)
+        cw = (a2[0] - q2[0]) * (b2[1] - q2[1]) - (a2[1] - q2[1]) * (b2[0] - q2[0])
+        st, en = (f"{l1}.start", f"{l2}.end") if cw > 0 else (f"{l2}.end", f"{l1}.start")
+        cmd.arc.center_point(center=q2, start=st, end=en, connect=False)
+        cmd.finish()
+        seed = add(Q, mul(unit(sub(P0, Q)), r + 0.5 * (norm(sub(P0, Q)) - r)))
+        tool = f"{name} tool"
+        self.d.cmd.solid.sweep(sketch=ask, profiles=[{"point": to2p(seed)}], path_sketch=psk,
+                               path=ids, operation="new_body", body_name=tool, name=name)
+        if not closed:
+            for X, d, k in ((chain[0][1], mul(_edge_tangent(chain[0][1], chain[0][2],
+                                                            chain[0][3]), -1), 1),
+                            (chain[-1][2], mul(_edge_tangent(chain[-1][2], chain[-1][1],
+                                                             chain[-1][3]), -1), 2)):
+                X2, n2 = self._round_end(body, X, d, [], self._faces_at(body, chain, k))
+                self._trim_beyond(f"{name} (end {k})", tool, X2, n2, 4 * r + 2)
+        keep = [kk for kk in getattr(self, "_rounds", []) if kk[5] and
+                _near_round(kk, [sg[3] for sg in chain] + [chain[0][1], chain[-1][2]], r)]
+        self._round_tool_keep(name, tool, keep, body, True)
+
+    def _faces_at(self, body, chain, k):
+        """The two faces of the chain's first (k=1) or last edge, as
+        _round_end wants them (by name)."""
+        sg = chain[0] if k == 1 else chain[-1]
+        m = sg[3]
+        faces = {f["name"]: f for f in self.faces(body)}
+        for e in self.edges(body):
+            if norm(sub(tuple(e["mid"]), m)) < 1e-3:
+                fs = [faces.get(_strip_index(x)) for x in _split_top(e["name"])]
+                if len(fs) == 2 and all(fs):
+                    return tuple(fs)
+        return ({"name": ""}, {"name": ""})
+
+    def _round_all(self, name, plans, rad):
+        """Every edge's round as a tool body, joined, then cut from (or added
+        to) the body: False, with nothing changed, if any step fails."""
+        cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+        rounds = list(getattr(self, "_rounds", []))
+        try:
+            tools = {True: [], False: []}
+            body = None
+            step = "start"
+            for i, (p, pl) in enumerate(plans):
+                nm = f"{name} (edge {i + 1})"
+                step = f"edge {i + 1} {pl[0] if pl[0] == 'arc' else 'line'} at {[round(c, 2) for c in p]}"
+                if pl[0] == "arc":
+                    t, cv = self._fillet_by_revolve(nm, pl, rad, apply=False)
+                    body = pl[8]
+                else:
+                    t, cv = self._fillet_by_profile(nm, pl, rad, apply=False)
+                    body = pl[7]
+                tools[cv].append(t)
+            for cv, ts in tools.items():
+                if not ts:
+                    continue
+                step = "join tools"
+                if len(ts) > 1:
+                    self.d.cmd.solid.combine(target=ts[0], tools=ts[1:], operation="join",
+                                             name=f"{name} (tools{'' if cv else ', added'})")
+                step = "cut"
+                self.d.cmd.solid.combine(target=body, tools=[ts[0]],
+                                         operation="cut" if cv else "join",
+                                         name=name if cv or not tools[True] else f"{name} (added)")
+            self.rep["features"].append(name)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+            self._rounds = rounds
+            self.rep["warnings"].append(f"{name}: its rounds as one tool failed at {step} "
+                                        f"({str(e)[:160]})")
+            return False
 
     def _round_tool_keep(self, name, tool, keep, body, convex):
         """Take from the tool body what lies inside the earlier rounds it
@@ -2104,13 +2519,14 @@ class Replay:
                                       name=f"{name} (keep {i + 1})")
             self.d.cmd.solid.combine(target=tool, tools=[kb], operation="cut",
                                      name=f"{name} (trim {i + 1})")
-        self.d.cmd.solid.combine(target=body, tools=[tool],
-                                 operation="cut" if convex else "join", name=f"{name} (cut)")
+        if body is not None:
+            self.d.cmd.solid.combine(target=body, tools=[tool],
+                                     operation="cut" if convex else "join", name=f"{name} (cut)")
 
-    def _fillet_by_revolve(self, name, pl, rad):
+    def _fillet_by_revolve(self, name, pl, rad, apply=True):
         """Fusion's round of a circular edge: the corner profile turned
         about the wall's axis along the edge."""
-        _, c, ax, R, t, side, A, B, free, body, joint = pl
+        _, c, ax, R, t, side, A, B, body, pa, pb = pl
         r = _num(rad)
 
         def radial(X):
@@ -2121,11 +2537,10 @@ class Replay:
         n = ax if th >= 0 else mul(ax, -1)
         th = abs(th)
         o = add(c, mul(ax, dot(sub(A, c), ax)))
-        keep = [k for k in getattr(self, "_rounds", []) if k[5] and _near_round(k, (A, B), r)]
-        # run on past a free end where an earlier round stops the ball
-        over = (2 * r / R) if keep else 0.0
-        a0 = -(over if free[0] else joint[0] / R)
-        a1 = th + (over if free[1] else joint[1] / R)
+        # turned on a little past both ends, then cut back to the planes it
+        # ends on
+        over = min(0.5, (2 * r + 1) / R)
+        a0, a1 = -over, th + over
         # the profile in the plane through the axis at angle a0 from A
         ca, sa = math.cos(a0), math.sin(a0)
         e0 = add(mul(ea, ca), mul(cross(n, ea), sa))
@@ -2155,20 +2570,49 @@ class Replay:
         args = dict(sketch=sk, profiles=[{"point": to2(seed)}],
                     axis={"origin": list(o), "dir": list(n)},
                     angle=f"{math.degrees(a1 - a0):.9g} deg")
-        if not keep:
-            self.d.cmd.solid.revolve(**args, operation="cut", name=name)
-        else:
-            tool = f"{name} tool"
-            self.d.cmd.solid.revolve(**args, operation="new_body", body_name=tool, name=name)
-            self._round_tool_keep(name, tool, keep, body, True)
+        tool = f"{name} tool"
+        self.d.cmd.solid.revolve(**args, operation="new_body", body_name=tool, name=name)
+        for i, (X, nn) in enumerate((pa, pb)):
+            self._trim_beyond(f"{name} (end {i + 1})", tool, X, nn, 4 * r + 2)
+        if not apply:
+            return tool, True
+        self.d.cmd.solid.combine(target=body, tools=[tool], operation="cut",
+                                 name=f"{name} (cut)")
         self.rep["features"].append(name)
 
-    def _fillet_by_profile(self, name, pl, rad):
+    def _trim_beyond(self, name, tool, X, n, size):
+        """Cut from the tool body what lies past the plane through X (n
+        pointing out)."""
+        xd = unit(cross(n, (1, 0, 0) if abs(n[0]) < 0.9 else (0, 1, 0)))
+        yd = cross(n, xd)
+        sk = f"{name} plane"
+        self._free_name(sk)
+        cmd = self.d.cmd.sketch
+        cmd.create(plane={"origin": list(X), "x_dir": list(xd), "y_dir": list(yd)}, name=sk)
+        h = size
+        q = [[-h, -h], [h, -h], [h, h], [-h, h]]
+        ids = []
+        for i in range(4):
+            a = f"{ids[-1]}.end" if ids else q[0]
+            b = f"{ids[0]}.start" if i == 3 else q[i + 1]
+            ids.append(cmd.line(points=[a, b], infer=False, connect=False)["created"]["curves"][0])
+        cmd.finish()
+        cutter = f"{name} cutter"
+        self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": [0, 0]}],
+                                 distance=f"{2 * size:.9g} mm", direction="positive",
+                                 operation="new_body", body_name=cutter, name=name)
+        self.d.cmd.solid.combine(target=tool, tools=[cutter], operation="cut",
+                                 name=f"{name} (trim)")
+
+    def _fillet_by_profile(self, name, pl, rad, apply=True):
         """Fusion's round as a cut (convex) or join (concave) of the region
         between the cylinder and its tangent planes, along the edge."""
-        o, ax, u1, u2, convex, s0, s1, body = pl
+        o, ax, u1, u2, convex, s0, s1, body, span, pa, pb = pl
         r = _num(rad)
-        org = add(o, mul(ax, s0))
+        org = add(o, mul(ax, 0.5 * (s0 + s1)))
+        # from the plane it ends on at one end to the one at the other
+        ext = {"from_": {"plane": {"origin": list(pa[0]), "normal": list(pa[1])}},
+               "to": {"plane": {"origin": list(pb[0]), "normal": list(pb[1])}}}
         xd = u1
         yd = cross(ax, xd)
 
@@ -2209,9 +2653,16 @@ class Replay:
         # surface, so what lies inside that round stays
         keep = [k for k in getattr(self, "_rounds", []) if convex and k[5] and
                 _near_round(k, [add(org, mul(ax, (s1 - s0) * i / 40)) for i in range(41)], r)]
+        if not apply:
+            tool = f"{name} tool"
+            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}], **ext,
+                                     operation="new_body", body_name=tool, name=name)
+            if keep:
+                self._round_tool_keep(name, tool, keep, None, True)
+            self._rounds = getattr(self, "_rounds", []) + [(o, ax, r, span[0], span[1], convex)]
+            return tool, convex
         if not keep:
-            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}],
-                                     distance=f"{s1 - s0:.9g} mm", direction="positive",
+            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}], **ext,
                                      operation="cut" if convex else "join", name=name)
             w = str(self.d.cmd.timeline.inspect(feature=name).get("warning") or "")
             if convex and "no material" in w:
@@ -2219,21 +2670,13 @@ class Replay:
                 convex = False
         else:
             tool = f"{name} tool"
-            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}],
-                                     distance=f"{s1 - s0:.9g} mm", direction="positive",
+            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}], **ext,
                                      operation="new_body", body_name=tool, name=name)
-            for i, (ko, kax, kr, ks0, ks1, _) in enumerate(keep):
-                kb = f"{name} keep{i + 1}"
-                self.d.cmd.solid.cylinder(base=list(add(ko, mul(kax, ks0))), axis=list(kax),
-                                          radius=f"{kr:.9g} mm", height=f"{ks1 - ks0:.9g} mm",
-                                          operation="new_body", body_name=kb,
-                                          name=f"{name} (keep {i + 1})")
-                self.d.cmd.solid.combine(target=tool, tools=[kb], operation="cut",
-                                         name=f"{name} (trim {i + 1})")
-            self.d.cmd.solid.combine(target=body, tools=[tool], operation="cut",
-                                     name=f"{name} (cut)")
+            self._round_tool_keep(name, tool, keep, body, True)
         self.rep["features"].append(name)
-        self._rounds = getattr(self, "_rounds", []) + [(o, ax, r, s0, s1, convex)]
+        # what a later round keeps of this one: its own edge's run, not the
+        # little the tool ran on past it
+        self._rounds = getattr(self, "_rounds", []) + [(o, ax, r, span[0], span[1], convex)]
 
     def _dry(self, command, params):
         """Whether a command would succeed here (run and rolled back)."""
