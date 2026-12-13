@@ -51,7 +51,14 @@ Verified on three private sample designs (not distributed with this repo):
   - The main body at the marker is within 0.01 mm³ of Fusion's final body
     (28609.91 mm³); it has one face more (a sliver and a face split
     differently).
-  - A hidden root part imports as a closed solid that matches Fusion's.
+  - A hidden root part imports as a closed solid that matches Fusion's. It
+    sits first in the timeline, as in Fusion, but suppressed rather than
+    hidden: it is an earlier state of the main body lying over it, and
+    SolidCraft's face references caught on it when the timeline recomputed.
+  - The whole timeline, rolled forward past the marker (the copies and
+    the uncomputed features included), recomputes with no failing feature.
+    The converter checks this on every build (`recompute_errors` in the
+    report).
   - Parameters: 251 of Fusion's 280 dimension and feature parameters (the
     copies' included) are in the document under Fusion's own `dN` name, on
     the same sketch or feature, with the same value; no SolidCraft parameter

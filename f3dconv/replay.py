@@ -3510,17 +3510,30 @@ class Replay:
         for rp in subs.values():
             self.param_renames += rp.param_renames
         self._insert_upto(None, self.D.component)
-        if early:
+        if early and not os.environ.get("F3D_NOEARLY"):
             try:
                 n0 = self._last_feature() or 0
+                ids0 = self._feature_ids() or set()
                 self.d.cmd.timeline.roll_to(position=0)
                 for occ in early:
                     self._place_tree(occ)
+                # suppressed: a hidden body lying over this component's own
+                # (an earlier state of it) catches SolidCraft's face and edge
+                # references when the timeline recomputes, and breaks them
+                new = sorted((self._feature_ids() or set()) - ids0)
+                if new:
+                    self.d.cmd.timeline.suppress(features=new)
+                    self.rep["warnings"].append(
+                        f"{', '.join(o.name for o in early)}: placed at the start of the "
+                        "timeline, suppressed (Fusion keeps it hidden; lying over this "
+                        "component's body it would catch SolidCraft's face references on "
+                        "recompute)")
                 n1 = self._last_feature() or 0
                 if marker is not None:
                     marker += n1 - n0
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"parts placed before the component: {str(e)[:160]}")
+        self._recompute_check()
         if marker is not None:
             # Fusion's timeline marker: the features after it are in the
             # timeline but not computed
@@ -3530,6 +3543,23 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
+
+    def _recompute_check(self):
+        """Recompute the whole timeline from its start, as reopening the
+        document and rolling it forward does, and report every feature that
+        fails then (the build itself can succeed where a recompute fails)."""
+        try:
+            n = len(self.d.inspect_design(measure=False, sketches=False)["timeline"])
+            self.d.cmd.timeline.roll_to(position=0)
+            self.d.cmd.timeline.roll_to(position=n)
+            tl = self.d.inspect_design(measure=False, sketches=False)["timeline"]
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"recompute check not run ({str(e)[:120]})")
+            return
+        bad = [(t["name"], str(t["error"])[:160]) for t in tl if t.get("error")]
+        self.rep["recompute_errors"] = len(bad)
+        for nm, why in bad[:20]:
+            self.rep["warnings"].append(f"{nm}: fails when the timeline recomputes ({why})")
 
     def _comp_name(self, comp):
         from .features import component_name
