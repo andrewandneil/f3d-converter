@@ -10,6 +10,7 @@ pub mod neutron;
 pub mod profiles;
 pub mod pyfmt;
 pub mod sab;
+pub mod sc;
 pub mod sketchdb;
 pub mod stepout;
 pub mod xref;
