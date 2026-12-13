@@ -20,6 +20,7 @@ model:
 from __future__ import annotations
 
 import math
+import os
 
 from . import profiles as PR
 from . import facerefs as FREF
@@ -846,9 +847,18 @@ class Replay:
         """Fusion's name for a feature, taken back from a feature SolidCraft
         named on its own (a sketch a command made)."""
         try:
-            self.d.cmd.timeline.inspect(feature=name)
+            got = self.d.cmd.timeline.inspect(feature=name)
         except Exception:  # noqa: BLE001
             return
+        try:
+            # a feature of that name in another component is its own
+            # (feature names repeat across components, as in Fusion)
+            here = self.d.cmd.component.list().get("active")
+            there = ((got or {}).get("definition") or {}).get("component")
+            if here is not None and there is not None and there != here:
+                return
+        except Exception:  # noqa: BLE001
+            pass
         k = 1
         while True:
             alt = f"{name}_auto{'' if k == 1 else k}"
@@ -1631,9 +1641,26 @@ class Replay:
             return False
         kw = {"faces": picks, "distance": _mag(expr), "name": f.name,
               "operation": f.spec.operation}
-        self.d.cmd.solid.extrude(**kw)
+        r = self.d.cmd.solid.extrude(**kw)
+        self._name_face_sketch(f, r)
         self.rep["features"].append(f.name)
         return True
+
+    def _name_face_sketch(self, f, r):
+        """A face extrude in SolidCraft draws the face in a sketch of its own,
+        which takes the next free SketchN: a name Fusion gives a sketch of its
+        own later on. Named after the extrude instead (Fusion has no sketch
+        there)."""
+        try:
+            fid = (r or {}).get("feature")
+            sk = (self.d.cmd.timeline.inspect(feature=fid).get("definition") or {}).get("sketch")
+            if sk is None:
+                return
+            name = f"{f.name} face"
+            self._free_name(name)
+            self.d.cmd.timeline.rename(feature=sk, name=name)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _extrude_ref_face(self, f, expr):
         """A face extrude with nothing cached: the face Fusion's reference
@@ -1653,9 +1680,10 @@ class Replay:
         pos = (val >= 0) == out
         if sp.operation == "cut":
             pos = False          # into the body
-        self.d.cmd.solid.extrude(faces=[list(ref[0])], distance=_mag(expr),
-                                 direction="positive" if pos else "negative",
-                                 name=f.name, operation=sp.operation)
+        r = self.d.cmd.solid.extrude(faces=[list(ref[0])], distance=_mag(expr),
+                                     direction="positive" if pos else "negative",
+                                     name=f.name, operation=sp.operation)
+        self._name_face_sketch(f, r)
         if sp.operation == "cut":
             self._fix_empty_cut(f)
         self.rep["features"].append(f.name)
@@ -3328,10 +3356,24 @@ class Replay:
     def run(self):
         self.bind_cache()
         self.bind_tags()
+        self._hidden_parts = self._hidden_placements()
+        if self.D.component and (self.D.others or self._hidden_parts):
+            # Fusion's features act on their own component's bodies: not on
+            # a copy lying on them, nor on the parts placed in or beside it
+            self.only_component = self.D.component
+        # what Fusion's timeline places in the root before this component
+        # (put in at the start once the rest is built: a body lying where
+        # the sketches are drawn would catch their points as they are drawn)
+        first = min((f.tpos for f in self.D.features if f.tpos is not None), default=None)
+        early = []
+        for k, occ in list(self._hidden_parts):
+            if occ.parent is None and first is not None and k < first:
+                early.append(occ)
+                self._hidden_parts.remove((k, occ))
         if self.D.component:
             # the timeline builds in a component of the root, as in Fusion
             try:
-                self.d.cmd.component.create(name=self.D.component, activate=True)
+                self.d.cmd.component.create(name=self.D.component, activate=True, parent=0)
                 self.rep["component"] = self.D.component
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"component {self.D.component}: {e}")
@@ -3340,6 +3382,13 @@ class Replay:
         here = self.D.component
         subs = {}
         for rp, f in self._merged_order():
+            while self._hidden_parts and f.tpos is not None and \
+                    self._hidden_parts[0][0] < f.tpos and (rp is self or not f.rolled_back):
+                _, occ = self._hidden_parts.pop(0)
+                if occ.parent is None or self._comp_name(occ.parent) == self.D.component:
+                    if here != self.D.component:
+                        here = self._enter(self, subs)
+                    self._place_tree(occ)
             if f.rolled_back and marker is None:
                 # inserted designs go in before the marker, as computed
                 self.inserts()
@@ -3360,6 +3409,17 @@ class Replay:
             self.param_renames += rp.param_renames
         if not inserted:
             self.inserts()
+        if early:
+            try:
+                n0 = self._last_feature() or 0
+                self.d.cmd.timeline.roll_to(position=0)
+                for occ in early:
+                    self._place_tree(occ)
+                n1 = self._last_feature() or 0
+                if marker is not None:
+                    marker += n1 - n0
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"parts placed before the component: {str(e)[:160]}")
         if marker is not None:
             # Fusion's timeline marker: the features after it are in the
             # timeline but not computed
@@ -3370,6 +3430,102 @@ class Replay:
                 self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
 
+    def _comp_name(self, comp):
+        from .features import component_name
+        return component_name(self._refs_index()[0], comp)
+
+    def _hidden_placements(self):
+        """[(timeline position, occurrence)]: the parts Fusion places in the
+        root or in this component that it does not draw (hidden: it keeps
+        no placed path for them, and leaves them out of an export), whose
+        bodies only its blobs hold; each with what it holds. In timeline
+        order."""
+        from . import container, xref
+        try:
+            bulk = container.open_f3d(self.D.path).design.bulk
+            self._occs = xref.tree(bulk)
+            at = xref.created_at(bulk, self._occs)
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"placed parts: {str(e)[:160]}")
+            self._occs = []
+            return []
+        others = {E.component for E in (self.D.others or [])}
+        mine = {o.comp for o in self._occs if o.name == self.D.component}
+        out = []
+        for o in self._occs:
+            if o.shown or o.occ not in at or o.name in others or o.name == self.D.component:
+                continue
+            if o.parent is None or o.parent in mine:
+                out.append((at[o.occ], o))
+        return sorted(out, key=lambda x: x[0])
+
+    def _place_tree(self, top):
+        """A part Fusion keeps as bodies (a base feature, or a design
+        inserted and its link broken), and the parts placed under it, each
+        a component with its bodies, where Fusion places it; hidden, as
+        Fusion has it."""
+        import tempfile
+        from . import xref
+        kids = {}
+        for o in self._occs:
+            kids.setdefault(o.parent, []).append(o)
+        parent = self.D.component if top.parent is not None else None
+        tmp = tempfile.mkdtemp(prefix=".f3dconv-part-", dir=getattr(self, "work_dir", None))
+        self.tmp_dirs = getattr(self, "tmp_dirs", []) + [tmp]
+        todo = [(top, parent, xref.IDENTITY)]
+        hide, made = [], []
+        while todo:
+            o, par, pw = todo.pop(0)
+            w = xref.mat_mul(pw, o.local) if o.local else pw
+            try:
+                self.d.cmd.component.activate(component=par if par else 0)
+                before = set(self.bodies_all())
+                steps = xref.write_steps(self.D.path, [xref.Placed(o.comp, o.name, [], w, o.guid)],
+                                         tmp) if o.guid else {}
+                if o.comp in steps:
+                    path, wrote, skipped = steps[o.comp]
+                    mat = [[w[4 * r], w[4 * r + 1], w[4 * r + 2], w[4 * r + 3] * 10]
+                           for r in range(3)]
+                    r = self.d.cmd.file.insert_step(path=path, name=o.name, matrix=mat,
+                                                    tolerance=1e-6)
+                    for sb in (r or {}).get("surface_bodies") or []:
+                        self.rep["warnings"].append(
+                            f"{o.name}: {sb.get('name')} came in as surfaces, not a solid "
+                            f"({str(sb.get('reason'))[:120]})")
+                    for nm, why in skipped:
+                        self.rep["warnings"].append(f"{o.name}: {nm} not converted ({why})")
+                else:
+                    self.d.cmd.component.create(name=o.name, parent=par if par else 0,
+                                                activate=False)
+                hide += [b for b in self.bodies_all() if b not in before]
+                made.append(o.name)
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"{o.name}: {str(e)[:160]}")
+                continue
+            for c in kids.get(o.comp, []):
+                if not c.shown:
+                    todo.append((c, o.name, w))
+        # back in the component the timeline builds in
+        try:
+            self.d.cmd.component.activate(component=self.D.component if parent else 0)
+        except Exception:  # noqa: BLE001
+            pass
+        if hide:
+            try:
+                self.d.cmd.browser.visibility(visible=False, items=hide)
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"{top.name}: not hidden ({str(e)[:120]})")
+        self.rep.setdefault("hidden_parts", []).extend(made)
+        self.rep["warnings"].append(
+            f"{top.name}: placed hidden, with {len(made) - 1} part(s) under it: Fusion draws "
+            "none of it (it keeps no placed path for them) and leaves it out of an export")
+
+    def bodies_all(self):
+        try:
+            return [b["name"] for b in self.d.cmd.inspect.measure().get("bodies", [])]
+        except Exception:  # noqa: BLE001
+            return []
+
     def _do(self, f):
         """Build one timeline feature."""
         try:
@@ -3378,7 +3534,7 @@ class Replay:
             elif f.kind == "extrude":
                 self.extrude(f)
             elif f.kind in ("fillet", "chamfer"):
-                before = set(self.bodies())
+                before = set(self.bodies_all())
                 try:
                     (self.fillet if f.kind == "fillet" else self.chamfer)(f)
                 finally:

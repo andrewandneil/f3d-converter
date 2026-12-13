@@ -119,6 +119,63 @@ def find(bulk, root_comp=None):
     return out
 
 
+@dataclass
+class Occ:
+    occ: int
+    comp: int
+    name: str
+    parent: int | None          # the parent component (None: the root's)
+    local: tuple | None         # 4x4 row-major in the parent, cm (None: identity)
+    shown: bool                 # Fusion keeps a placed path (drawn) for it
+    guid: str | None = None     # its final bodies' blob
+
+
+def tree(bulk):
+    """Every occurrence (class 309): the component it places, the
+    component it sits in (its reference to that component's class-435
+    record, the component's id + 1), its own transform there, and whether
+    a placed path (class 403) names it: Fusion keeps those for what it
+    draws, and leaves out of an export what it does not (hidden)."""
+    ix = FX.Index(bulk)
+    cls = _classes(ix)
+    comps = {i for i, c in cls.items() if "397" in c}
+    roots = {o for _, o, _ in FX.timeline_lists(ix)}
+    root = {i for i in comps if any(h in roots for h in _allrefs(ix, i))}
+    drawn = set()
+    for i, c in cls.items():
+        if "403" in c:
+            drawn.update(x for x in _allrefs(ix, i) if "309" in cls.get(x, ()))
+    out = []
+    for i, c in sorted(cls.items()):
+        if "309" not in c:
+            continue
+        rr = ix.refs(i)
+        cc = [x for x in rr if x in comps]
+        par = [x - 1 for x in rr if "435" in cls.get(x, ()) and x - 1 in comps]
+        if len(cc) != 1 or cc[0] in root or len(par) != 1:
+            continue
+        out.append(Occ(i, cc[0], FX.component_name(ix, cc[0]) or f"Component{cc[0]}",
+                       None if par[0] in root else par[0], _matrix(ix, i), i in drawn,
+                       _guid(ix, cls, cc[0])))
+    return out
+
+
+def created_at(bulk, occs):
+    """{occurrence: the timeline position of the item that places it}."""
+    ix = FX.Index(bulk)
+    tl = next(iter(FX.timeline_lists(ix)), None)
+    if tl is None:
+        return {}
+    refs = [set(_allrefs(ix, i)) for i in tl[2]]
+    out = {}
+    for o in occs:
+        keys = {o.occ, o.occ + 1}
+        k = next((k for k, r in enumerate(refs) if keys & r), None)
+        if k is not None:
+            out[o.occ] = k
+    return out
+
+
 def write_steps(f3d_path, placed, out_dir):
     """Each placed component's final bodies as <out_dir>/<name>.step.
     -> {component: (path, [written body names], [skipped (name, why)])}"""
@@ -139,7 +196,8 @@ def write_steps(f3d_path, placed, out_dir):
             continue
         safe = re.sub(r"[^A-Za-z0-9._ ()-]+", "_", p.name)
         path = os.path.join(out_dir, f"{safe}.step")
-        body_names = [f"Body{i + 1}" for i in range(len(bodies))]
+        # named after the part, as Fusion's export names them
+        body_names = [p.name] + [f"{p.name} ({i + 1})" for i in range(1, len(bodies))]
         w, s = stepout.write(path, m, bodies, body_names, p.name)
         res[p.comp] = (path, w, s)
     return res

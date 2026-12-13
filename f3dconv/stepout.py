@@ -215,7 +215,11 @@ class _Body:
     def edge(self, e):
         if e.index not in self.edges:
             v0, v1 = self.vertex(e.start), self.vertex(e.end)
-            c = self.curve(e.curve)
+            q = _edge_piece(e)
+            if q is not e.curve:
+                # (kept alive: curves are written once per object, by id)
+                self.__dict__.setdefault("_pieces", []).append(q)
+            c = self.curve(q)
             sense = ".F." if e.sense_reversed else ".T."
             self.edges[e.index] = self.w.add(f"EDGE_CURVE('',{v0},{v1},{c},{sense})")
         return self.edges[e.index]
@@ -236,6 +240,82 @@ class _Body:
         faces = [self.face(f) for f in body.faces]
         shell = self.w.add(f"CLOSED_SHELL('',({','.join(faces)}))")
         return self.w.add(f"MANIFOLD_SOLID_BREP('{_q(name)}',{shell})")
+
+
+def _edge_piece(e):
+    """The part of a spline an edge runs along, as a spline of its own: a
+    reader trims a closed curve between the edge's vertices whichever way
+    round it likes. ACIS keeps the edge's range on its curve (negated when
+    the edge runs against it; below the curve's start on a closed one, a
+    period on)."""
+    c = e.curve
+    if c is None or c.kind != "spline" or not getattr(c, "knots", None):
+        return c
+    k0, kn = c.knots[0], c.knots[-1]
+    a, b = e.params
+    if e.sense_reversed:
+        a, b = -b, -a
+    if a > b:
+        a, b = b, a
+    eps = 1e-9 * max(1.0, abs(kn - k0))
+    if a < k0 - eps and _dist(c.poles[0], c.poles[-1]) < 1e-9:
+        a, b = a + (kn - k0), b + (kn - k0)
+    a, b = max(a, k0), min(b, kn)
+    if (a <= k0 + eps and b >= kn - eps) or b - a <= eps:
+        return c
+    try:
+        q = _bspline_piece(c, a, b)
+    except Exception:  # noqa: BLE001 - the whole curve, as before
+        return c
+    # only where the piece runs between the edge's own vertices
+    ends = {tuple(q.poles[0]), tuple(q.poles[-1])}
+    tol = 1e-6 * max(1.0, max(abs(x) for pt in c.poles for x in pt))
+    if all(any(_dist(v, x) < max(tol, 1e-6) for x in ends) for v in (e.start, e.end)) and \
+            _dist(q.poles[0], q.poles[-1]) > 1e-9:
+        return q
+    return c
+
+
+def _dist(p, q):
+    return sum((x - y) ** 2 for x, y in zip(p, q)) ** 0.5
+
+
+def _bspline_piece(c, a, b):
+    """The spline c on [a, b]: a and b inserted to full multiplicity
+    (Boehm), the poles between taken (weights in homogeneous form)."""
+    import copy
+    p = c.degree
+    U = list(c.knots)
+    w = list(c.weights) if c.weights else [1.0] * len(c.poles)
+    P = [tuple(x * wi for x in pt) + (wi,) for pt, wi in zip(c.poles, w)]
+    for t in (a, b):
+        have = sum(1 for k in U if abs(k - t) < 1e-12)
+        for _ in range(max(0, p - have)):
+            k = max(i for i in range(len(U) - 1) if U[i] <= t + 1e-15) if t < U[-1] else \
+                max(i for i in range(len(U) - 1) if U[i] < U[-1])
+            Q = []
+            for i in range(len(P) + 1):
+                if i <= k - p:
+                    Q.append(P[i])
+                elif i > k:
+                    Q.append(P[i - 1])
+                else:
+                    den = U[i + p] - U[i]
+                    al = (t - U[i]) / den if den else 0.0
+                    Q.append(tuple(al * x + (1 - al) * y for x, y in zip(P[i], P[i - 1])))
+            U.insert(k + 1, t)
+            P = Q
+    # clamped on [a, b]; with a at multiplicity p the curve there is the
+    # pole before a's first knot (the first pole when a is the start)
+    knots = [a] * (p + 1) + [k for k in U if a + 1e-12 < k < b - 1e-12] + [b] * (p + 1)
+    n = len(knots) - p - 1
+    start = next(i for i in range(len(U)) if abs(U[i] - a) < 1e-12)
+    Pi = P[start - 1:start - 1 + n] if start >= 1 else P[:n]
+    out = copy.copy(c)
+    out.knots = knots
+    out.poles = [tuple(x / q[-1] for x in q[:-1]) for q in Pi]
+    out.weights = [q[-1] for q in Pi] if c.weights else None
+    return out
 
 
 def _q(s):
