@@ -3352,7 +3352,7 @@ class Replay:
             if f.frame is None:
                 self.rep["warnings"].append(f"{f.name}: no use found; skipped")
                 return
-            if self._plane_at_angle(f):
+            if self._plane_at_angle(f) or self._plane_tangent(f):
                 return
             # where Fusion placed it (how it was defined is not decoded)
             o, x, y = f.frame
@@ -3407,6 +3407,78 @@ class Replay:
         self.work_planes[f.eid] = f.name
         self.rep["features"].append(f.name)
         return True
+
+    def _plane_tangent(self, f):
+        """Fusion's Tangent Plane: a plane touching a curved model face where
+        Fusion placed it (the frame's origin), turned by its own angle
+        parameter."""
+        if not getattr(f, "face_input", None) or f.frame is None:
+            return False
+        recs = []
+        try:
+            ix, fi = self._refs_index()
+            recs = FREF.input_recipes(ix, f.face_input)
+        except Exception:  # noqa: BLE001
+            return False
+        rc = next((r for r in recs if r.kind == "face" and r.groups), None)
+        snap = fi.faces(rc.groups[0]) if rc else []
+        if not snap or not all(fc.surface is not None and fc.surface.kind != "plane"
+                               for fc in snap):
+            return False
+        o, x, y = f.frame
+        pname = f.param_names.get("RotateAngle")
+        expr = _signed(f.params.get("RotateAngle") or "0 deg")
+        cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+        try:
+            if pname:
+                tmp = f"fusion_{pname}_{id(f) % 100000}"
+                self.d.cmd.parameters.add(name=tmp, expression=expr)
+                angle = tmp
+            else:
+                angle = expr
+            # Fusion turns the plane from where it touches at the picked
+            # point; SolidCraft from a reference it is parallel to at 0
+            nf = cross(x, y)
+            self.d.cmd.construct.plane.tangent(face={"face": list(o)}, at=list(o),
+                                               reference={"plane": {"normal": list(nf)}},
+                                               angle=angle, name=f.name)
+            got = self._plane_frame(f.name)
+            if got is None or abs(abs(dot(got[1], nf)) - 1) > 1e-6 or \
+                    abs(dot(nf, sub(got[0], o))) > 1e-4:
+                raise RuntimeError(f"it lies elsewhere than Fusion's ({got})")
+        except Exception as e:  # noqa: BLE001
+            self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+            self.rep["warnings"].append(f"{f.name}: tangent plane not built ({str(e)[:140]}); "
+                                        "placed where Fusion has it")
+            return False
+        if pname:
+            self.param_renames.append((tmp, pname))
+        self.work_planes[f.eid] = f.name
+        self.rep["features"].append(f.name)
+        return True
+
+    def _plane_frame(self, name):
+        """(origin, normal) of a construction plane as SolidCraft built it:
+        read from a scratch sketch on it, then undone."""
+        cp = None
+        try:
+            cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+            tmp = f"_frame_{name}"
+            self.d.cmd.sketch.create(plane=name, name=tmp)
+            wp = self.d.cmd.sketch.inspect(sketch=tmp)["world_plane"]
+            return tuple(wp["origin"]), unit(cross(wp["x_dir"], wp["y_dir"]))
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            if cp is not None:
+                try:
+                    try:
+                        self.d.cmd.sketch.finish()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def offset_faces(self, f):
         """Fusion's Offset Faces: the faces its recipes name, moved along

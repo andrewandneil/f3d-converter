@@ -82,8 +82,10 @@ Verified on three private sample designs (not distributed with this repo):
     which lie in the same place.
   - Still open: Fusion's `Position` (captured position) and `CutPaste`
     timeline items are not reproduced as items (their effect, the parts'
-    placements and the copies, is), and a plane at an angle about a body
-    edge is built where Fusion placed it, not about the edge.
+    placements and the copies, is).
+  - Work planes are built the way Fusion defines them: at an angle about a
+    sketch line, or tangent to a curved face, each driven by Fusion's
+    angle parameter; the converter checks each lies where Fusion has it.
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.

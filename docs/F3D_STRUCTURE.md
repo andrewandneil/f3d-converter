@@ -336,8 +336,12 @@ A **plane at an angle** about a sketch line refers to a class-425 record,
 which refers to a class-314 record holding the sketch's id and the line's
 primary id (u64 each). Its angle is the parameter of role `RotateAngle`
 (class 274 → 308). Fusion measures it from the line's sketch plane: 90°
-stands square to the sketch. One about a body edge refers to a class-268
-edge recipe instead.
+stands square to the sketch.
+
+A **tangent plane** (on a cylinder or cone) has no class-425 record: its
+class-306 record refers to a class-268 input whose recipe names the curved
+face. The frame's origin is the point where it touches. Its angle is again
+the `RotateAngle` parameter, turned from that point about the face's axis.
 
 ### Parameter records of sketch dimensions
 

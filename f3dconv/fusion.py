@@ -59,6 +59,7 @@ class Feature:
     rolled_back: bool = False         # after the timeline marker
     frame: tuple | None = None        # work plane: (origin mm, x_dir, y_dir)
     angle_axis: tuple | None = None   # plane at angle: (sketch id, curve id) it turns about
+    face_input: int | None = None     # a plane on a model face (tangent): its class-268 input
 
     @property
     def name(self):
@@ -576,6 +577,33 @@ def _work_plane_frames(bulk, feats, sketches=None):
             f.frame = ((m[3] * 10, m[7] * 10, m[11] * 10), x, y)
             break
         f.angle_axis = _plane_axis(R, f.rec, sketches or {})
+        if f.angle_axis is None:
+            f.face_input = _plane_face_input(R, f.rec)
+
+
+def _plane_face_input(R, rec):
+    """A plane on a model face (Fusion's Tangent Plane): the plane's frame
+    record (class 306) refers to a class-268 input holding the face's
+    recipe."""
+    import struct
+
+    def refs(eid):
+        body = R.body(eid) or b""
+        out = []
+        for q in range(11, len(body) - 9):
+            if body[q] == 1:
+                r = struct.unpack_from("<Q", body, q + 1)[0]
+                if R.first(r):
+                    out.append(r)
+        return out
+
+    for a in refs(rec):
+        if R.first(a)[0] != "306":
+            continue
+        for c in refs(a):
+            if R.first(c)[0] == "268":
+                return c
+    return None
 
 
 def _plane_axis(R, rec, sketches):
