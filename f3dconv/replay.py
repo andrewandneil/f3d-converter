@@ -3352,6 +3352,8 @@ class Replay:
             if f.frame is None:
                 self.rep["warnings"].append(f"{f.name}: no use found; skipped")
                 return
+            if self._plane_at_angle(f):
+                return
             # where Fusion placed it (how it was defined is not decoded)
             o, x, y = f.frame
             self.d.cmd.construct.plane.offset(base={"x_dir": list(x), "y_dir": list(y)},
@@ -3370,6 +3372,41 @@ class Replay:
             self.d.cmd.construct.plane.offset(base=base, offset=dd * sum(n), name=f.name)
         self.work_planes[f.eid] = f.name
         self.rep["features"].append(f.name)
+
+    def _plane_at_angle(self, f):
+        """Fusion's plane at an angle about a sketch line, driven by its own
+        parameter. Fusion measures the angle from the line's sketch plane,
+        SolidCraft from square to it: the plane's angle is Fusion's less 90°,
+        written against a parameter holding Fusion's value and name."""
+        if not f.angle_axis or not f.params.get("RotateAngle"):
+            return False
+        sid, cid = f.angle_axis
+        em = getattr(self, "emitters", {}).get(sid)
+        sk = self.sketch_name.get(sid)
+        if em is None or sk is None or cid not in em.cv:
+            return False
+        pname = f.param_names.get("RotateAngle")
+        expr = _signed(f.params["RotateAngle"])
+        cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+        try:
+            if pname:
+                tmp = f"fusion_{pname}_{id(f) % 100000}"
+                self.d.cmd.parameters.add(name=tmp, expression=expr)
+                angle = f"{tmp} - 90 deg"
+            else:
+                angle = f"({expr}) - 90 deg"
+            self.d.cmd.construct.plane.at_angle(axis={"sketch": sk, "curve": em.cv[cid]},
+                                                angle=angle, name=f.name)
+        except Exception as e:  # noqa: BLE001
+            self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+            self.rep["warnings"].append(f"{f.name}: plane at angle not built ({str(e)[:120]}); "
+                                        "placed where Fusion has it")
+            return False
+        if pname:
+            self.param_renames.append((tmp, pname))
+        self.work_planes[f.eid] = f.name
+        self.rep["features"].append(f.name)
+        return True
 
     def offset_faces(self, f):
         """Fusion's Offset Faces: the faces its recipes name, moved along

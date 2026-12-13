@@ -34,7 +34,7 @@ MARKERS = ("Extrude", "Fillet", "Chamfer", "Mirror", "WorkPlane", "Sketch", "Off
            "Revolve", "Hole", "Shell", "Combine", "Split", "Move", "Pattern")
 PARAM_TAGS = ("AlongDistance", "Distance", "Distance 1", "Distance 2", "Radius", "Side1Offset", "Side2Offset",
               "ProfileOffset", "TaperAngle", "countU", "mirrorStitchTolerance",
-              "TangencyWeight", "Side1Distance", "Side2Distance", "distance")
+              "TangencyWeight", "Side1Distance", "Side2Distance", "distance", "RotateAngle")
 GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\$?$")
 
 
@@ -58,6 +58,7 @@ class Feature:
     tpos: int | None = None           # position in the timeline list
     rolled_back: bool = False         # after the timeline marker
     frame: tuple | None = None        # work plane: (origin mm, x_dir, y_dir)
+    angle_axis: tuple | None = None   # plane at angle: (sketch id, curve id) it turns about
 
     @property
     def name(self):
@@ -458,7 +459,7 @@ def load(path: str, component_list=None, marker_at=None) -> Design:
     except Exception:  # noqa: BLE001
         pnames = {}
     _bind_feature_params(bulk, feats, sketches, pnames)
-    _work_plane_frames(bulk, feats)
+    _work_plane_frames(bulk, feats, sketches)
     blobs = _component_blobs(bulk, comp) if component_list is not None and comp else None
     marker = max((f.tpos for f in feats if f.tpos is not None and f.state is not None),
                  default=None) if marker_at is None else marker_at
@@ -473,7 +474,7 @@ def load(path: str, component_list=None, marker_at=None) -> Design:
     return D
 
 
-def _work_plane_frames(bulk, feats):
+def _work_plane_frames(bulk, feats, sketches=None):
     """A work plane's placed frame: its primary record refers to a record
     (class 306) holding a 4x4, row-major, in cm; its columns are the
     plane's x and y directions, normal and origin."""
@@ -505,6 +506,40 @@ def _work_plane_frames(bulk, feats):
                 continue
             f.frame = ((m[3] * 10, m[7] * 10, m[11] * 10), x, y)
             break
+        f.angle_axis = _plane_axis(R, f.rec, sketches or {})
+
+
+def _plane_axis(R, rec, sketches):
+    """A plane at an angle about a sketch line: the plane's record refers to
+    a class-425 record, which refers to a class-314 record holding the
+    sketch's id and the line's primary id (u64 each)."""
+    import struct
+
+    def refs(eid):
+        body = R.body(eid) or b""
+        out = []
+        for q in range(11, len(body) - 9):
+            if body[q] == 1:
+                r = struct.unpack_from("<Q", body, q + 1)[0]
+                if R.first(r):
+                    out.append(r)
+        return out
+
+    for a in refs(rec):
+        if R.first(a)[0] != "425":
+            continue
+        for c in refs(a):
+            if R.first(c)[0] != "314":
+                continue
+            body = R.body(c)
+            vals = [struct.unpack_from("<Q", body, q)[0] for q in range(11, len(body) - 7)]
+            for sid in (v for v in vals if v in sketches):
+                by_pid = {cv.pid: i for i, cv in sketches[sid].curves.items()
+                          if getattr(cv, "pid", None) and cv.kind == "line"}
+                hit = next((by_pid[v] for v in vals if v in by_pid), None)
+                if hit is not None:
+                    return (sid, hit)
+    return None
 
 
 def _other_timelines(bulk, every, mine):

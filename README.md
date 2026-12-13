@@ -52,13 +52,16 @@ Verified on three private sample designs (not distributed with this repo):
     (28609.91 mm³); it has one face more (a sliver and a face split
     differently).
   - A hidden root part imports as a closed solid that matches Fusion's.
-  - Parameters: 249 of Fusion's 280 dimension and feature parameters (the
+  - Parameters: 251 of Fusion's 280 dimension and feature parameters (the
     copies' included) are in the document under Fusion's own `dN` name, on
     the same sketch or feature, with the same value; no SolidCraft parameter
-    holds a `dN` name Fusion uses for something else. Not carried over:
-    fillet tangency weights (SolidCraft's constant fillet has none), the
-    radius of fillets built as profile cuts, work-plane angles, and
-    reference (driven) sketch dimensions.
+    holds a `dN` name Fusion uses for something else. A plane at an angle
+    is driven by a parameter with Fusion's name and value (SolidCraft
+    measures the angle from square to the sketch, so the plane's own input
+    is `dN - 90 deg`). Not carried over, as SolidCraft has nowhere to put
+    them: fillet tangency weights, offsets on through-all extents, reference
+    (driven) sketch dimensions, and the radius of the fillets built as
+    profile cuts.
   - Feature names, sketches and work planes follow Fusion's timeline order.
     The steps SolidCraft needs for one Fusion fillet or chamfer sit in a
     timeline folder named after it.
@@ -67,8 +70,8 @@ Verified on three private sample designs (not distributed with this repo):
     which lie in the same place.
   - Still open: Fusion's `Position` (captured position) and `CutPaste`
     timeline items are not reproduced as items (their effect, the parts'
-    placements and the copies, is), and how a work plane was defined is not
-    decoded (it is built where Fusion placed it).
+    placements and the copies, is), and a plane at an angle about a body
+    edge is built where Fusion placed it, not about the edge.
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.

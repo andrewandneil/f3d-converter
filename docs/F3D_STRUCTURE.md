@@ -330,9 +330,23 @@ holds a class-452 **recipe**:
 A `WorkPlane` record refers to a class-306 record that holds the plane's
 placed frame: a 4×4 row-major matrix of doubles at payload offset 66, in
 cm. Its first two columns are the plane's x and y directions, the third
-its normal, the fourth its origin. How the plane was defined (offset, at an
-angle, …) sits in the other records it refers to (classes 274, 425, 268),
-not decoded yet.
+its normal, the fourth its origin.
+
+A **plane at an angle** about a sketch line refers to a class-425 record,
+which refers to a class-314 record holding the sketch's id and the line's
+primary id (u64 each). Its angle is the parameter of role `RotateAngle`
+(class 274 → 308). Fusion measures it from the line's sketch plane: 90°
+stands square to the sketch. One about a body edge refers to a class-268
+edge recipe instead.
+
+### Parameter records of sketch dimensions
+
+A sketch dimension's record refers to a CommonData record (the ref after
+the `00 40 00 00 00 00 00 00 01` marker near its end). The class-308
+parameter record the parameter table names `dN` sits right beside it (one
+entity id either side) and refers back to it. Where the CommonData ref is
+missing, the 308 record is among the next three entity ids after the
+dimension's own.
 
 ### Offset faces
 
@@ -656,8 +670,8 @@ record is then an appearance id, not a name.
 | extrude header (operation, extent, direction, start) | understood |
 | profile picks and the region tree | understood (stored regions can be stale) |
 | face and edge references (recipes), face tags | understood |
-| offset faces (distance, faces), work-plane frames | understood |
-| work-plane definitions, `Position`, `CutPaste` | located, not decoded |
+| offset faces (distance, faces), work-plane frames, planes at an angle about a sketch line | understood |
+| planes about a body edge, `Position`, `CutPaste` | located, not decoded |
 | sweep | located, not decoded |
 | ASM SAB | planes, cylinders, cones, spheres, tori, lines, arcs, ellipses, exact B-splines |
 | timeline order and marker | understood (class-410 list) |
