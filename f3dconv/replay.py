@@ -125,6 +125,45 @@ def _arc_eval(e):
     return e.start, at((t0 + t1) / 2), e.end, c.point, r, False
 
 
+def _joint_over(X, d, ends, r):
+    """How far a round's tool runs on past its end X (d: the edge's
+    direction there, pointing out of the edge) where another picked edge
+    goes on, to take up the flat end that edge's own round leaves: 0 at a
+    free end."""
+    for a, b, m in ends:
+        for P, Q in ((a, b), (b, a)):
+            if norm(sub(P, X)) < 1e-4 and norm(sub(Q, X)) > 1e-4:
+                g = _edge_tangent(P, Q, m)    # into the other edge
+                ang = math.acos(max(-1.0, min(1.0, dot(d, g))))
+                if ang < 1e-4:                # it goes on smoothly
+                    return 0.0
+                return r * math.tan(min(ang, 1.2)) + 0.01
+    return 0.0
+
+
+def _edge_tangent(P, Q, m):
+    """The unit tangent at P of the edge P..Q (mid m), into the edge."""
+    u, v = sub(m, P), sub(Q, P)
+    nn = cross(u, v)
+    if norm(nn) < 1e-9 * max(1.0, norm(u) * norm(v)):
+        return unit(v)
+    # the circle through P, m, Q
+    uu, vv, uv = dot(u, u), dot(v, v), dot(u, v)
+    den = 2 * (uu * vv - uv * uv)
+    al = vv * (uu - uv) / den
+    be = uu * (vv - uv) / den
+    C = add(P, add(mul(u, al), mul(v, be)))
+    t = unit(cross(nn, sub(P, C)))
+    return t if dot(t, u) > 0 else mul(t, -1)
+
+
+def _near_round(k, pts, r):
+    """Whether a round k (axis point, axis, radius, s0, s1, convex) comes
+    within reach of a ball of radius r rolled through pts."""
+    a, b = add(k[0], mul(k[1], k[3])), add(k[0], mul(k[1], k[4]))
+    return min(_seg_dist3(p, a, b) for p in pts) < k[2] + 2 * r
+
+
 def _seg_dist3(p, a, b):
     ab = sub(b, a)
     L = dot(ab, ab)
@@ -1839,19 +1878,362 @@ class Replay:
             if "not supported" not in str(e) and "SMLib" not in str(e):
                 raise
             # keep the edges SolidCraft can round; name the rest
-            ok = [p for p in picks if self._dry("solid.fillet", {"edges": [p], "radius": rad})]
-            while ok and not self._dry("solid.fillet", {"edges": ok, "radius": rad}):
+            # Fusion's references name every edge of the round: no tangent
+            # propagation here, so one refused edge does not take the rest
+            one = {"radius": rad, "tangent_chain": False}
+            ok = [p for p in picks if self._dry("solid.fillet", {"edges": [p], **one})]
+            while ok and not self._dry("solid.fillet", {"edges": ok, **one}):
                 ok.pop()
-            if not ok:
+            rest = [p for p in picks if p not in ok]
+            # Fusion's round of each refused edge, cut (or added) exactly as
+            # its final B-rep has it
+            ends = self._edge_ends(picks)
+            plans = [(p, self._fillet_shape(p, r, ends) or self._fillet_arc_shape(p, r, ends))
+                     for p in rest]
+            if not ok and not all(pl for _, pl in plans):
                 raise
-            self.d.cmd.solid.fillet(edges=ok, radius=rad, name=f.name)
-            left = [[round(c, 3) for c in p] for p in picks if p not in ok]
-            self.rep["warnings"].append(f"{f.name}: {len(left)} of {len(picks)} edges left "
-                                        f"sharp, SolidCraft cannot round them: {left} "
-                                        f"({str(e)[:100]})")
-            picks = ok
+            names = iter([f.name] + [f"{f.name} ({i})" for i in range(2, 99)])
+            k = 0
+            if ok:
+                self.d.cmd.solid.fillet(edges=ok, radius=rad, tangent_chain=False,
+                                        name=next(names))
+            for p, pl in sorted(plans, key=lambda x: bool(x[1]) and x[1][0] == "arc"):
+                if not pl:
+                    continue
+                nm = next(names)
+                cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+                try:
+                    if pl[0] == "arc":
+                        self._fillet_by_revolve(nm, pl, rad)
+                    else:
+                        self._fillet_by_profile(nm, pl, rad)
+                    k += 1
+                except Exception as e2:  # noqa: BLE001
+                    self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+                    plans = [(q, None if q == p else x) for q, x in plans]
+                    self.rep["warnings"].append(f"{f.name}: Fusion's round of the edge at "
+                                                f"{[round(c, 3) for c in p]} not built "
+                                                f"({str(e2)[:160]})")
+            left = [[round(c, 3) for c in p] for p, pl in plans if pl is None]
+            if k:
+                self.rep["warnings"].append(
+                    f"{f.name}: {k} edge(s) SolidCraft cannot round (Fusion's ball rolls past "
+                    f"a short face) built as Fusion's exact round, a profile cut along the edge")
+            if left:
+                self.rep["warnings"].append(f"{f.name}: {len(left)} of {len(picks)} edges left "
+                                            f"sharp, SolidCraft cannot round them: {left} "
+                                            f"({str(e)[:100]})")
+            picks = ok + [p for p, pl in plans if pl]
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q] for q in picks]
+
+    def _model_edge(self, p):
+        """The model edge whose midpoint is nearest p: (start, end)."""
+        best = None
+        for b in self.bodies():
+            for e in self.edges(b):
+                d = norm(sub(tuple(e["mid"]), tuple(p)))
+                if best is None or d < best[0]:
+                    best = (d, tuple(e["start"]), tuple(e["end"]))
+        return None if best is None or best[0] > 1e-3 else best[1:]
+
+    def _fillet_shape(self, p, r, ends=()):
+        """Fusion's round of the straight edge at p between two planes, as
+        its rolling ball makes it: (axis point, axis, u1, u2, convex, s0, s1)
+        - the cylinder, the unit directions from its axis to the two lines
+        where it touches the planes, whether it takes material away, and its
+        run along the axis (the edge's). Checked against a cylinder of
+        Fusion's final B-rep where one is left."""
+        best = None
+        for bname, e, f1, f2 in self._edge_candidates():
+            dd = norm(sub(tuple(e["mid"]), tuple(p)))
+            if dd < 1e-3 and (best is None or dd < best[0]):
+                best = (dd, e, f1, f2, bname)
+        if best is None:
+            return None
+        _, e, f1, f2, body = best
+        a, b = tuple(e["start"]), tuple(e["end"])
+        ax = unit(sub(b, a))
+        n1, n2 = unit(tuple(f1["plane_normal"])), unit(tuple(f2["plane_normal"]))
+        c = dot(n1, n2)
+        if abs(1 + c) < 1e-9 or abs(1 - c) < 1e-9:
+            return None
+        m = tuple(e["mid"])
+
+        def off(w):
+            return norm(sub(w, mul(ax, dot(w, ax))))
+        # Fusion's own cylinder: where the ball rolls past a short face it
+        # touches a plane beyond the edge's own faces
+        fusion = None
+        for q, cax, rr, t0, t1, r0, r1 in self.final_cyls:
+            if abs(abs(dot(cax, ax)) - 1) > 1e-6 or abs(rr - r) > 1e-6 or abs(r0 - r1) > 1e-6:
+                continue
+            w = sub(q, m)
+            o = sub(q, mul(ax, dot(w, ax)))
+            d = off(sub(o, m))
+            if d < 2 * r + 1e-6 and (fusion is None or d < fusion[0]):
+                fusion = (d, o)
+        if fusion is None:        # the rolling ball on the edge's own faces
+            # convex where the other face falls away below each plane
+            sgn = 1 if dot(sub(tuple(f2["centroid"]), m), n1) < 0 else -1
+            o = sub(m, mul(add(n1, n2), sgn * r / (1 + c)))
+            planes = [(n1, tuple(f1["centroid"])), (n2, tuple(f2["centroid"]))]
+        else:
+            o = fusion[1]
+            planes = []
+            for b2 in self.bodies():
+                for fc in self.faces(b2):
+                    n = fc.get("plane_normal")
+                    if not n or abs(dot(unit(tuple(n)), ax)) > 1e-6:
+                        continue
+                    n = unit(tuple(n))
+                    # Fusion's ball touches to within a micron or so
+                    if abs(abs(dot(sub(o, tuple(fc["centroid"])), n)) - r) < 2e-3:
+                        planes.append((n, tuple(fc["centroid"])))
+            # the edge's own faces first, then the nearest others
+            own = [x for x in planes if any(norm(sub(x[0], nn)) < 1e-6 for nn in (n1, n2))]
+            rest = sorted((x for x in planes if x not in own),
+                          key=lambda x: norm(sub(x[1], m)))
+            planes = own + rest
+            uniq = []
+            for x in planes:
+                if all(norm(sub(x[0], y[0])) > 1e-6 for y in uniq):
+                    uniq.append(x)
+            planes = uniq[:2]
+            if len(planes) < 2:
+                return None
+        us, convex = [], []
+        for n, ctr in planes:
+            h = dot(sub(o, ctr), n)          # -r: axis in the material
+            convex.append(h < 0)
+            us.append(mul(n, 1 if h < 0 else -1))
+        if convex[0] != convex[1]:
+            return None
+        lo, hi = dot(sub(a, o), ax), dot(sub(b, o), ax)
+        if lo > hi:
+            a, b, lo, hi = b, a, hi, lo
+        others = [x for x in ends if norm(sub(x[2], tuple(e["mid"]))) > 1e-6]
+        ja, jb = _joint_over(a, mul(ax, -1), others, r), _joint_over(b, ax, others, r)
+        # a free end: where only air lies past it the tool runs on a little,
+        # so its end face does not lie on the body's face there
+        w = unit(add(us[0], us[1]))
+        cn = add(o, mul(w, r * (1 + 1 / max(0.2, math.sqrt((1 + dot(us[0], us[1])) / 2))) / 2))
+        probes = [add(cn, mul(ax, lo - 0.05)), add(cn, mul(ax, hi + 0.05))]
+        try:
+            cls = [x["class"] for x in self.d.cmd.inspect.classify_points(
+                body=body, points=[list(q) for q in probes])["results"]]
+        except Exception:  # noqa: BLE001
+            cls = ["inside", "inside"]
+        if not ja and cls[0] == "outside":
+            ja = 0.05
+        if not jb and cls[1] == "outside":
+            jb = 0.05
+        lo -= ja
+        hi += jb
+        return (o, ax, us[0], us[1], convex[0], lo, hi, body)
+
+    def _edge_ends(self, picks):
+        """The end points of the model edges at the picks."""
+        out = []
+        for b in self.bodies():
+            for e in self.edges(b):
+                if any(norm(sub(tuple(e["mid"]), tuple(q))) < 1e-3 for q in picks):
+                    out.append((tuple(e["start"]), tuple(e["end"]), tuple(e["mid"])))
+        return out
+
+    def _fillet_arc_shape(self, p, r, ends=()):
+        """Fusion's round of the circular edge at p where a plane meets a
+        cylinder square to it: ("arc", axis point, axis, wall radius, the
+        plane's outward normal, side of the wall the material is on, the
+        edge's end points, which ends run on past (no picked edge goes on
+        there), body). Fusion's torus confirms it."""
+        hit = None
+        for b in self.bodies():
+            faces = {f["name"]: f for f in self.faces(b)}
+            for e in self.edges(b):
+                if norm(sub(tuple(e["mid"]), tuple(p))) > 1e-3:
+                    continue
+                names = [_strip_index(x) for x in _split_top(e["name"])]
+                fs = [faces.get(n) for n in names]
+                pl = [f for f in fs if f and f.get("plane_normal")]
+                cy = [f for f in fs if f and f.get("cylinder")]
+                if len(pl) == 1 and len(cy) == 1:
+                    hit = (b, e, pl[0], cy[0])
+        if hit is None:
+            return None
+        b, e, fp, fc = hit
+        cyl = fc["cylinder"]
+        ax = unit(tuple(cyl["axis"]))
+        t = unit(tuple(fp["plane_normal"]))
+        if abs(abs(dot(ax, t)) - 1) > 1e-6:
+            return None
+        R = cyl["radius"]
+        c = tuple(cyl["origin"])
+        m = tuple(e["mid"])
+        er = unit(sub(sub(m, c), mul(ax, dot(sub(m, c), ax))))
+        # material inside the wall (an outer wall) or outside it (a bore),
+        # as the other face of the edge lies
+        side = None
+        for q, tax, major, minor in self.final_tori:
+            if abs(minor - r) > 1e-4 or abs(abs(dot(unit(tax), ax)) - 1) > 1e-6:
+                continue
+            w = sub(q, c)
+            if norm(sub(w, mul(ax, dot(w, ax)))) > 1e-3:
+                continue
+            if abs(major - (R - r)) < 1e-3:
+                side = 1
+            elif abs(major - (R + r)) < 1e-3:
+                side = -1
+        if side is None:
+            return None
+        A, B = tuple(e["start"]), tuple(e["end"])
+        others = [x for x in ends if norm(sub(x[2], m)) > 1e-6]
+        tang = [mul(_edge_tangent(A, B, m), -1), mul(_edge_tangent(B, A, m), -1)]
+        joint = [_joint_over(X, d, others, r) for X, d in zip((A, B), tang)]
+        free = [j == 0.0 for j in joint]
+        return ("arc", c, ax, R, t, side, A, B, free, b, joint)
+
+    def _round_tool_keep(self, name, tool, keep, body, convex):
+        """Take from the tool body what lies inside the earlier rounds it
+        runs into, then cut (or add) it."""
+        for i, (ko, kax, kr, ks0, ks1, _) in enumerate(keep):
+            kb = f"{name} keep{i + 1}"
+            self.d.cmd.solid.cylinder(base=list(add(ko, mul(kax, ks0))), axis=list(kax),
+                                      radius=f"{kr:.9g} mm", height=f"{ks1 - ks0:.9g} mm",
+                                      operation="new_body", body_name=kb,
+                                      name=f"{name} (keep {i + 1})")
+            self.d.cmd.solid.combine(target=tool, tools=[kb], operation="cut",
+                                     name=f"{name} (trim {i + 1})")
+        self.d.cmd.solid.combine(target=body, tools=[tool],
+                                 operation="cut" if convex else "join", name=f"{name} (cut)")
+
+    def _fillet_by_revolve(self, name, pl, rad):
+        """Fusion's round of a circular edge: the corner profile turned
+        about the wall's axis along the edge."""
+        _, c, ax, R, t, side, A, B, free, body, joint = pl
+        r = _num(rad)
+
+        def radial(X):
+            w = sub(X, c)
+            return unit(sub(w, mul(ax, dot(w, ax))))
+        ea, eb = radial(A), radial(B)
+        th = math.atan2(dot(cross(ea, eb), ax), dot(ea, eb))
+        n = ax if th >= 0 else mul(ax, -1)
+        th = abs(th)
+        o = add(c, mul(ax, dot(sub(A, c), ax)))
+        keep = [k for k in getattr(self, "_rounds", []) if k[5] and _near_round(k, (A, B), r)]
+        # run on past a free end where an earlier round stops the ball
+        over = (2 * r / R) if keep else 0.0
+        a0 = -(over if free[0] else joint[0] / R)
+        a1 = th + (over if free[1] else joint[1] / R)
+        # the profile in the plane through the axis at angle a0 from A
+        ca, sa = math.cos(a0), math.sin(a0)
+        e0 = add(mul(ea, ca), mul(cross(n, ea), sa))
+        E = add(o, mul(e0, R))
+        Q = sub(sub(E, mul(e0, side * r)), mul(t, r))
+        T1, T2 = add(Q, mul(t, r)), add(Q, mul(e0, side * r))
+        sk = f"{name} profile"
+        self._free_name(sk)
+        cmd = self.d.cmd.sketch
+        # the sketch's normal is the way the revolve turns (A towards B)
+        yv = mul(n, -1)
+        cmd.create(plane={"origin": list(o), "x_dir": list(e0), "y_dir": list(yv)}, name=sk)
+
+        def to2(w):
+            q = sub(w, o)
+            return [round(dot(q, e0), 9), round(dot(q, yv), 9)]
+        l1 = cmd.line(points=[to2(T1), to2(E)], infer=False, connect=False)["created"]["curves"][0]
+        l2 = cmd.line(points=[f"{l1}.end", to2(T2)], infer=False, connect=False)["created"]["curves"][0]
+        # the arc between the two touch points, the short way
+        cw = (to2(T1)[0] - to2(Q)[0]) * (to2(T2)[1] - to2(Q)[1]) - \
+            (to2(T1)[1] - to2(Q)[1]) * (to2(T2)[0] - to2(Q)[0])
+        st, en = (f"{l1}.start", f"{l2}.end") if cw > 0 else (f"{l2}.end", f"{l1}.start")
+        cmd.arc.center_point(center=to2(Q), start=st, end=en, connect=False)
+        cmd.finish()
+        mid = unit(sub(E, Q))
+        seed = add(Q, mul(mid, r + 0.5 * (norm(sub(E, Q)) - r)))
+        args = dict(sketch=sk, profiles=[{"point": to2(seed)}],
+                    axis={"origin": list(o), "dir": list(n)},
+                    angle=f"{math.degrees(a1 - a0):.9g} deg")
+        if not keep:
+            self.d.cmd.solid.revolve(**args, operation="cut", name=name)
+        else:
+            tool = f"{name} tool"
+            self.d.cmd.solid.revolve(**args, operation="new_body", body_name=tool, name=name)
+            self._round_tool_keep(name, tool, keep, body, True)
+        self.rep["features"].append(name)
+
+    def _fillet_by_profile(self, name, pl, rad):
+        """Fusion's round as a cut (convex) or join (concave) of the region
+        between the cylinder and its tangent planes, along the edge."""
+        o, ax, u1, u2, convex, s0, s1, body = pl
+        r = _num(rad)
+        org = add(o, mul(ax, s0))
+        xd = u1
+        yd = cross(ax, xd)
+
+        def to2(w):
+            q = sub(w, org)
+            return [round(dot(q, xd), 9), round(dot(q, yd), 9)]
+        T1, T2 = add(org, mul(u1, r)), add(org, mul(u2, r))
+        mid = unit(add(u1, u2))
+        sk = f"{name} profile"
+        self._free_name(sk)
+        cmd = self.d.cmd.sketch
+        cmd.create(plane={"origin": list(org), "x_dir": list(xd), "y_dir": list(yd)}, name=sk)
+        # the corner the round replaces: between the arc and the two
+        # tangent planes, which meet at V (the edge)
+        c = dot(u1, u2)
+        V = add(org, mul(add(u1, u2), r / (1 + c)))
+        pts = [T1, V, T2]
+        seed = add(org, mul(mid, r + 0.5 * (norm(sub(V, org)) - r)))
+        ids = []
+        for i in range(len(pts) - 1):
+            a = f"{ids[-1]}.end" if ids else to2(pts[i])
+            ln = cmd.line(points=[a, to2(pts[i + 1])], infer=False, connect=False)
+            ids.append(ln["created"]["curves"][0])
+        # the arc T2 -> T1 about the axis (counter-clockwise from u2 to u1
+        # in this frame is the short way only if u1 is ahead of u2)
+        ang = math.atan2(dot(u2, yd), dot(u2, xd))
+        ccw_from_t2 = ang < 0
+        st, en = (f"{ids[-1]}.end", f"{ids[0]}.start") if ccw_from_t2 else \
+            (f"{ids[0]}.start", f"{ids[-1]}.end")
+        arc = cmd.arc.center_point(center=to2(org), start=st, end=en, connect=False)
+        aid = arc["created"]["curves"][0]
+        try:
+            cmd.dimension(entities=[aid], type="radius", value=rad)
+        except Exception:  # noqa: BLE001
+            pass
+        cmd.finish()
+        # an earlier round this one runs into: Fusion's ball stops on its
+        # surface, so what lies inside that round stays
+        keep = [k for k in getattr(self, "_rounds", []) if convex and k[5] and
+                _near_round(k, [add(org, mul(ax, (s1 - s0) * i / 40)) for i in range(41)], r)]
+        if not keep:
+            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}],
+                                     distance=f"{s1 - s0:.9g} mm", direction="positive",
+                                     operation="cut" if convex else "join", name=name)
+            w = str(self.d.cmd.timeline.inspect(feature=name).get("warning") or "")
+            if convex and "no material" in w:
+                self.d.cmd.timeline.edit(feature=name, set={"operation": "join"})
+                convex = False
+        else:
+            tool = f"{name} tool"
+            self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(seed)}],
+                                     distance=f"{s1 - s0:.9g} mm", direction="positive",
+                                     operation="new_body", body_name=tool, name=name)
+            for i, (ko, kax, kr, ks0, ks1, _) in enumerate(keep):
+                kb = f"{name} keep{i + 1}"
+                self.d.cmd.solid.cylinder(base=list(add(ko, mul(kax, ks0))), axis=list(kax),
+                                          radius=f"{kr:.9g} mm", height=f"{ks1 - ks0:.9g} mm",
+                                          operation="new_body", body_name=kb,
+                                          name=f"{name} (keep {i + 1})")
+                self.d.cmd.solid.combine(target=tool, tools=[kb], operation="cut",
+                                         name=f"{name} (trim {i + 1})")
+            self.d.cmd.solid.combine(target=body, tools=[tool], operation="cut",
+                                     name=f"{name} (cut)")
+        self.rep["features"].append(name)
+        self._rounds = getattr(self, "_rounds", []) + [(o, ax, r, s0, s1, convex)]
 
     def _dry(self, command, params):
         """Whether a command would succeed here (run and rolled back)."""
