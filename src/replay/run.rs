@@ -222,7 +222,19 @@ impl Replay {
                 Err(e) => self.warn(format!("timeline marker: {}", e)),
             }
         }
+        // a rename rebuilds every feature after the marker: rolled to the
+        // start, nothing is rebuilt until the marker goes back
+        let back = match marker {
+            Some(m) if self.rep.contains_key("marker") => json!({"position": m}),
+            _ => json!({"position": "end"}),
+        };
+        let rolled = self.cmd("timeline.roll_to", json!({"position": 0})).is_ok();
         self.rename_params();
+        if rolled {
+            if let Err(e) = self.cmd("timeline.roll_to", back) {
+                self.warn(format!("timeline marker after renaming parameters: {}", e));
+            }
+        }
     }
 
     /// Each timeline's bodies get the physical material its body records name

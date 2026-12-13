@@ -213,7 +213,7 @@ pub fn sketch_ids(bulk: &[u8]) -> Vec<u64> {
 }
 
 pub fn plain_name(s: &str) -> bool {
-    !(is_guid(s) || s.contains("_Post20") || s.starts_with("Prism") || s.starts_with("Generic"))
+    !(is_guid(&s.to_ascii_lowercase()) || s.contains("_Post20") || s.starts_with("Prism") || s.starts_with("Generic"))
 }
 
 /// (features in stream order, sketch ids, body guid -> name)

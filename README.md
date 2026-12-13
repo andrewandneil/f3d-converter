@@ -36,7 +36,8 @@ designs.
 
 ## Status
 
-Verified on three private sample designs (not distributed with this repo):
+Verified on three private sample designs (not distributed with this repo).
+A fourth, saved by a later Fusion release, is listed last:
 
 - **`cob_led_assembly.f3d`** (23 timeline items, 5 bodies):
   - Every body matches the STEP in name, volume and face count.
@@ -50,9 +51,9 @@ Verified on three private sample designs (not distributed with this repo):
 
 - **A larger multi-component design** (271 timeline items, a timeline marker,
   two pasted copies of the main component, inserted and hidden parts):
-  - The main body at the marker is within 0.01 mm³ of Fusion's final body
-    (28609.91 mm³); it has one face more (a sliver and a face split
-    differently).
+  - The main body at the marker is within 0.021 mm³ of the STEP's
+    (28609.89 mm³) and has two faces more (117 in the STEP): slivers and
+    faces split differently where fillets are emulated.
   - A hidden root part imports as a closed solid that matches Fusion's. It
     sits first in the timeline, as in Fusion, but suppressed rather than
     hidden: it is an earlier state of the main body lying over it, and
@@ -86,6 +87,17 @@ Verified on three private sample designs (not distributed with this repo):
   - Work planes are built the way Fusion defines them: at an angle about a
     sketch line, or tangent to a curved face, each driven by Fusion's
     angle parameter; the converter checks each lies where Fusion has it.
+
+- **A design saved by a later Fusion release** (an assembly of two
+  components and some 60 inserted parts, with engraved text):
+  - It reads: the record class codes differ in files from other Fusion
+    releases, and the converter now maps them through the class GUIDs (see
+    `docs/FORMAT.md` §3a). Its tool bodies, one per letter for text, pair
+    with the right extrudes.
+  - **Not 1:1 yet.** The second component and the inserted parts are not
+    placed. The main body is not Fusion's: two bodies where the STEP has
+    one, and features that still fail (fillets that find no edge, extrudes
+    from model faces).
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.

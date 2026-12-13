@@ -47,7 +47,7 @@ Primitive encodings used throughout:
 |---|---|
 | length-prefixed ASCII | `u32 len` + `len` bytes |
 | length-prefixed UTF-16 | `u32 char_count` + `2*count` bytes LE |
-| schema/class version | 3-digit ASCII string (`"321"`, `"430"`) stamped per record |
+| class code | 3-digit ASCII string (`"321"`, `"430"`) stamped per record (see §3a) |
 | double | raw little-endian IEEE-754 |
 | entity reference | `0x01` tag + `u64` id |
 
@@ -75,6 +75,38 @@ The BulkStream stores each type's records in this same sorted-id order, so the
 MetaStream is the index that lets a reader locate any entity.
 
 Also present: an `EntityTracking` section = `u32 count` + `count * u64 ids`.
+
+## 3a. Class codes
+
+Every BulkStream record begins `03 00 00 00` + three ASCII digits + `u32`
+entity id. The digits are a **class code**, and the code is not fixed: the
+same class has different codes in different files. An entity has one record
+per level of its class hierarchy that stores data, each with that level's
+code.
+
+The MetaStream numbers them. Its class definitions read
+
+```
+[u32 36][class GUID][u32 len][parent class GUID][u32 flags][u32 len][module name] ...
+```
+
+Walking the definitions in order, each GUID not seen before, the class's
+and then its parent's, takes the next code from 256. This reproduces every
+record's code in all four sample files.
+
+The GUIDs are stable across Fusion releases; the codes shift as classes are
+added. Two examples from the samples:
+
+| class | GUID | codes seen |
+|---|---|---|
+| component | `42054630-20A0-40E1-B969-CFE9E742F5C9` | 391, 397, 398, 405 |
+| occurrence | `CE2913AA-CFE0-4F04-9102-24424ED3BCFA` | 309, 362, 370, 406 |
+
+The converter names classes by the codes of the file it was first written
+against and translates each file's codes through the GUIDs on opening it
+(`neutron::class_guids`, `sketchdb::register_classes`). Codes of classes it
+does not name are set apart (`~` + code), so that no other class can pass
+for one of them.
 
 ## 4. BulkStream — the payload
 

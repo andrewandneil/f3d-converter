@@ -112,5 +112,10 @@ pub fn open(path: &str) -> Result<Container> {
             c.preview_png = Some(data);
         }
     }
+    for s in &c.segments {
+        if let (Some(b), Some(m)) = (&s.bulk, &s.meta) {
+            crate::sketchdb::register_classes(b, m);
+        }
+    }
     Ok(c)
 }

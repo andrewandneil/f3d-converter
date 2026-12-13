@@ -587,9 +587,11 @@ impl Replay {
         out
     }
 
-    /// Newer caches hold one tool body per selected profile: an extrude takes
-    /// as many tool bodies as it has profiles (one for a face extrude), then
-    /// its profile face and any region/reference faces.
+    /// Newer caches hold, newest first, each extrude's tool bodies (one per
+    /// profile, or per glyph of a text, or one for regions that merge) and
+    /// then its profile face and any region/reference faces. An extrude of
+    /// model faces caches no profile: its tools run on into the next
+    /// extrude's, whose profile covers only its own.
     fn bind_seq(&mut self) {
         let fs = &self.dz.features;
         let mut ex: Vec<&Feature> = fs.iter().filter(|f| f.kind == "extrude" && f.state.is_some() && !f.suppressed).collect();
@@ -600,28 +602,47 @@ impl Replay {
             ex = fs.iter().filter(|f| f.kind == "extrude" && f.tpos.is_some()).collect();
             ex.sort_by_key(|f| std::cmp::Reverse(f.tpos));
         }
-        let seq = &self.cache.seq;
-        let mut i = 0;
+        // (tools, flats) runs
+        let mut groups: Vec<(Vec<Rc<Body>>, Vec<Rc<Body>>)> = Vec::new();
+        for (k, b) in &self.cache.seq {
+            if k == "tool" {
+                if groups.last().map(|g| !g.1.is_empty()).unwrap_or(true) {
+                    groups.push((Vec::new(), Vec::new()));
+                }
+                groups.last_mut().unwrap().0.push(b.clone());
+            } else if k == "flat" {
+                if let Some(g) = groups.last_mut() {
+                    g.1.push(b.clone());
+                }
+            }
+        }
+        let mut gi = 0;
         let mut tool_of = IndexMap::new();
         let mut tool_bodies = IndexMap::new();
         for f in ex {
-            let n = f.spec.as_ref().map(|s| s.profiles.len().max(1)).unwrap_or(1);
-            while i < seq.len() && seq[i].0 != "tool" {
-                i += 1;
-            }
-            let mut tools = Vec::new();
-            while i < seq.len() && seq[i].0 == "tool" && tools.len() < n {
-                tools.push(seq[i].1.clone());
-                i += 1;
-            }
+            let Some(g) = groups.get_mut(gi) else { break };
+            let profiled = f.spec.as_ref().map(|s| !s.profiles.is_empty()).unwrap_or(true);
+            let mut tools = std::mem::take(&mut g.0);
             let mut prof = None;
-            if f.spec.as_ref().map(|s| !s.profiles.is_empty()).unwrap_or(true) {
-                if i < seq.len() && seq[i].0 == "flat" {
-                    prof = Some(seq[i].1.clone());
-                    i += 1;
+            // a run's profile face that takes in all its tools is this
+            // extrude's (a text's glyphs); one an extrude of model faces runs
+            // into is the next extrude's, taking in only that one's tools
+            let own = profiled || g.1.first().map(|fl| tools.iter().all(|t| covers(fl, t))).unwrap_or(true);
+            if own {
+                if profiled {
+                    prof = g.1.first().cloned();
                 }
-                while i < seq.len() && seq[i].0 == "flat" {
-                    i += 1;
+                gi += 1;
+            } else {
+                let fl = g.1[0].clone();
+                let (theirs, mine): (Vec<Rc<Body>>, Vec<Rc<Body>>) = tools.iter().cloned().partition(|t| covers(&fl, t));
+                if theirs.is_empty() || mine.is_empty() {
+                    // the profile tells nothing apart: one tool, as a face
+                    // extrude of one face makes
+                    g.0 = tools.split_off(1);
+                } else {
+                    g.0 = theirs;
+                    tools = mine;
                 }
             }
             if !tools.is_empty() {
@@ -741,3 +762,29 @@ pub enum EdgeAt {
 }
 
 pub type RefEdge = (EdgeAt, Option<P3>, Option<P3>);
+
+/// `tool` starts on the profile face `flat`: it reaches the face's plane, and
+/// seen along its normal the face takes in all of it.
+fn covers(flat: &Body, tool: &Body) -> bool {
+    let (n, d) = face_plane(&flat.faces[0]);
+    let hs: Vec<f64> = body_points(tool).iter().map(|q| dot(*q, n)).collect();
+    let (h0, h1) = (hs.iter().copied().fold(f64::INFINITY, f64::min), hs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if d < h0 - 1e-4 || d > h1 + 1e-4 {
+        return false;
+    }
+    let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = unit(cross(n, a));
+    let v = cross(n, u);
+    let span = |b: &Body| {
+        let p = body_points(b);
+        let us: Vec<f64> = p.iter().map(|q| dot(*q, u)).collect();
+        let vs: Vec<f64> = p.iter().map(|q| dot(*q, v)).collect();
+        let lo = |x: &[f64]| x.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = |x: &[f64]| x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (lo(&us), hi(&us), lo(&vs), hi(&vs))
+    };
+    let (fu0, fu1, fv0, fv1) = span(flat);
+    let (tu0, tu1, tv0, tv1) = span(tool);
+    let t = 1e-4;
+    tu0 >= fu0 - t && tu1 <= fu1 + t && tv0 >= fv0 - t && tv1 <= fv1 + t
+}

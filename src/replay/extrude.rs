@@ -995,8 +995,15 @@ impl Replay {
 
     fn cached_seeds(&mut self, f: &Feature, sid: u64, fr: &Frame, loose: bool) -> Option<Vec<Value>> {
         let t = self.tool_of.get(&f.eid.unwrap_or(0))?.clone();
-        let p = t.profile?;
-        let faces: Faces2 = p.faces.iter().map(|fc| face_loops_2d(fc, &|q| fr.to2(q), 128)).collect();
+        let faces: Faces2 = match &t.profile {
+            Some(p) => p.faces.iter().map(|fc| face_loops_2d(fc, &|q| fr.to2(q), 128)).collect(),
+            // no profile cached with the tool: a straight extrude's start cap
+            // is its profile
+            None => tool_start_cap(f, &t.tool, fr).iter().map(|fc| face_loops_2d(fc, &|q| fr.to2(q), 128)).collect(),
+        };
+        if faces.is_empty() {
+            return None;
+        }
         self.loose_area = None;
         let sk = self.sketch_name[&sid].clone();
         let seeds = self.profile_seeds(&sk, &faces, loose, false);
@@ -1289,3 +1296,33 @@ pub fn py_repr(v: &Value) -> String {
     }
 }
 
+
+/// The planar faces of an extrude's cached tool that cap it at its start:
+/// square to the sketch normal, at the end nearest the start plane (the
+/// sketch plane moved by the start offset). Empty for a tapered extrude,
+/// whose caps differ from its profile.
+fn tool_start_cap(f: &Feature, tool: &Body, fr: &Frame) -> Vec<Rc<Face>> {
+    if f.params.get("TaperAngle").map(|a| num(a).abs() > 1e-12).unwrap_or(false) {
+        return vec![];
+    }
+    let caps: Vec<(f64, &Rc<Face>)> = tool
+        .faces
+        .iter()
+        .filter(|fc| fc.surface.as_ref().map(|s| s.kind == "plane").unwrap_or(false))
+        .filter_map(|fc| {
+            let (n, d) = crate::geom::face_plane(fc);
+            let c = dot(n, fr.n);
+            ((c.abs() - 1.0).abs() < 1e-9).then(|| (d * c.signum(), fc))
+        })
+        .collect();
+    if caps.is_empty() {
+        return vec![];
+    }
+    let d0 = dot(fr.n, fr.o);
+    let off = f.params.get("ProfileOffset").filter(|o| !o.is_empty()).map(|o| num(o).abs()).unwrap_or(0.0);
+    let gap = |h: f64| (h - d0 - off).abs().min((h - d0 + off).abs());
+    let lo = caps.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let hi = caps.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let h = if gap(lo) <= gap(hi) { lo } else { hi };
+    caps.into_iter().filter(|c| (c.0 - h).abs() < 1e-6).map(|c| c.1.clone()).collect()
+}

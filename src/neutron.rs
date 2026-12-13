@@ -153,6 +153,35 @@ pub fn parse_meta_sections(meta: &[u8]) -> Vec<TypeSection> {
     out
 }
 
+/// Each record class's code in this file -> its class GUID. A record's
+/// three-digit class code is not fixed: the MetaStream lists its class
+/// definitions (`[u32 36][class GUID][u32 len][parent GUID][u32 flags]
+/// [u32 len][module]...`), and walking them in order, each GUID not yet seen,
+/// the class's and then its parent's, takes the next code from 256. So the
+/// same class has different codes in files saved by other Fusion versions.
+pub fn class_guids(meta: &[u8]) -> Vec<(String, String)> {
+    static DEF: Lazy<regex::bytes::Regex> =
+        Lazy::new(|| regex::bytes::Regex::new(r"(?-u)\x24\x00\x00\x00([0-9A-Fa-f-]{36})([\x24-\x26])\x00\x00\x00").unwrap());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in DEF.captures_iter(meta) {
+        let l2 = m[2][0] as usize;
+        let end = m.get(0).unwrap().end();
+        let j = end + l2;
+        if j + 8 > meta.len() || u32le(meta, j + 4) > 40 {
+            continue;
+        }
+        let g = String::from_utf8_lossy(&m[1]).into_owned();
+        let parent = String::from_utf8_lossy(&meta[end..j]).into_owned();
+        for x in [g, parent] {
+            if seen.insert(x.clone()) {
+                out.push(((256 + out.len()).to_string(), x));
+            }
+        }
+    }
+    out
+}
+
 // --- BulkStream: the parameter table ------------------------------------------
 
 #[derive(Debug, Clone, serde::Serialize)]

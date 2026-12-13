@@ -257,6 +257,56 @@ pub fn contains(b: &[u8], needle: &[u8]) -> bool {
 
 // --- the record index ------------------------------------------------------------
 
+/// The class codes this converter names, by class GUID, as files saved by
+/// the Fusion version it was first written against number them. Each file's
+/// own codes are read as these (see `neutron::class_guids`).
+const CANONICAL_CLASSES: [(&str, &str); 17] = [
+    ("42054630-20A0-40E1-B969-CFE9E742F5C9", "397"), // component
+    ("CE2913AA-CFE0-4F04-9102-24424ED3BCFA", "309"), // occurrence
+    ("3B6814F4-D87B-46BD-AD9D-0BE07880F7BB", "403"), // placed occurrence path
+    ("CD57BC48-50EC-47DC-975A-FB6DEA72F4DA", "405"),
+    ("74CA4562-59F8-4C97-8AD1-F8297C21F9AA", "345"),
+    ("904F885E-D859-4755-A7EF-6EBED8732FAD", "435"),
+    ("C3423E04-7E85-4B44-8E31-A5FA9C100052", "450"),
+    ("7ACC2A03-0261-4879-A14A-A93D661A5BDC", "452"),
+    ("2CA5A1CD-C99B-4C9B-91AF-57989148E841", "307"),
+    ("5662F619-2281-4AD9-93DC-1FCFDA1062E7", "268"),
+    ("0D383DB2-A6E5-48C7-82D5-ED3DD0C275C5", "393"),
+    ("9716F783-676D-42E0-93F9-EBF273E7C035", "366"),
+    ("ABA79BE7-D8D2-4C17-B59B-C2035E111F77", "279"),
+    ("7B6C3C2D-4096-4E6D-B225-699E8C2D9355", "306"),
+    ("E2CEFD18-D755-4E09-8E7F-953A2F6D43F8", "314"),
+    ("5A1BF548-241F-46FD-9FB5-E4B05126EB9D", "425"),
+    ("7A6A3D31-BE74-4E19-9115-20642944C2E4", "308"),
+];
+
+type CodeMap = std::collections::HashMap<String, String>;
+
+static CLASS_MAPS: Lazy<std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<CodeMap>>>> =
+    Lazy::new(Default::default);
+
+/// Read a segment's record class codes as the canonical ones: a known class
+/// takes its canonical code, any other code is set apart (`~` + code) so it
+/// cannot pass for one. `bulk` must stay where it is while it is read.
+pub fn register_classes(bulk: &[u8], meta: &[u8]) {
+    let canon: std::collections::HashMap<&str, &str> = CANONICAL_CLASSES.iter().copied().collect();
+    let map: CodeMap = crate::neutron::class_guids(meta)
+        .into_iter()
+        .map(|(code, g)| {
+            let c = canon.get(g.to_ascii_uppercase().as_str()).map(|c| c.to_string()).unwrap_or_else(|| format!("~{code}"));
+            (code, c)
+        })
+        .collect();
+    if map.is_empty() {
+        return;
+    }
+    CLASS_MAPS.lock().unwrap().insert((bulk.as_ptr() as usize, bulk.len()), std::sync::Arc::new(map));
+}
+
+fn class_map(bulk: &[u8]) -> Option<std::sync::Arc<CodeMap>> {
+    CLASS_MAPS.lock().unwrap().get(&(bulk.as_ptr() as usize, bulk.len())).cloned()
+}
+
 /// Every record of the stream by entity id: (class code, start, end).
 pub struct Records<'a> {
     pub b: &'a [u8],
@@ -283,10 +333,14 @@ impl<'a> Records<'a> {
             }
         }
         let mut by_id: IndexMap<u64, Vec<(String, usize, usize)>> = IndexMap::new();
+        let map = class_map(bulk);
         for (k, &v) in offs.iter().enumerate() {
             let e = offs.get(k + 1).copied().unwrap_or(n);
             let Some(eid) = u32at(bulk, v + 7) else { continue };
-            let cls = String::from_utf8_lossy(&bulk[v + 4..v + 7]).into_owned();
+            let mut cls = String::from_utf8_lossy(&bulk[v + 4..v + 7]).into_owned();
+            if let Some(c) = map.as_ref().and_then(|m| m.get(&cls)) {
+                cls = c.clone();
+            }
             by_id.entry(eid as u64).or_default().push((cls, v, e));
         }
         Records { b: bulk, by_id }
