@@ -124,35 +124,52 @@ Known differences that come from SolidCraft, not from the converter:
 
 ## Install
 
+The converter is written in Rust. It needs SolidCraft's `solidcraft-cli`,
+found through `$SOLIDCRAFT_CLI`, then `PATH`, then the installed app.
+
 ```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -e .           # pulls in the `solidcraft` package
+cargo build --release      # target/release/f3dconv
 ```
 
 ## Use
 
 ```bash
 # Show the decoded timeline and parameters
-python -m f3dconv.cli inspect path/to/model.f3d
+f3dconv inspect path/to/model.f3d
 
-# Convert to a parametric SolidCraft document
-python -m f3dconv.cli convert path/to/model.f3d -o out.sc
+# Convert to a parametric SolidCraft document (a headless SolidCraft session)
+f3dconv convert path/to/model.f3d -o out.sc
+
+# ... or build it in a running SolidCraft, to watch it appear
+f3dconv convert path/to/model.f3d -o out.sc --connect 127.0.0.1:7878
 ```
 
-```python
-from f3dconv import replay
-report = replay.build("model.f3d", "/abs/path/out.sc")
-print(report["features"], report["sketches"], report["warnings"])
-```
+`convert` prints a JSON report: the sketches and features built, the
+parameters added and renamed, and a warning for everything that is not 1:1.
+SolidCraft writes the document, and reads the temporary STEP files of placed
+parts, in the output's folder.
 
-SolidCraft only writes inside the folders it allows, such as its recovery
-folder and the current project, so give an absolute output path inside one of
-them.
+### The Python reference
+
+The converter was first written in Python (`f3dconv/`). That version stays in
+the repository as the reference until the Rust port has been shown equal to
+it on every sample, then it goes. The parity tools:
+
+- `tools/parity.sh <layer> files...`: each decoded layer (container, neutron,
+  sab, fusion, xref, facerefs) dumped by both and compared.
+- `tools/cmdlog.py`: the Python converter, logging every SolidCraft call.
+  The Rust converter logs the same calls when `$F3DCONV_CMDLOG` names a file.
+- `tools/replay_parity.sh files...`: the Rust conversion of each design, its
+  command stream compared call by call with the Python log
+  (`tools/cmddiff.py`), and its report compared too (`tools/repdiff.py`).
 
 ## Layout
 
 ```
-f3dconv/
+src/              the Rust converter (one module per Python one below;
+                  replay/ splits replay.py, sc.rs is the SolidCraft client,
+                  pyfmt.rs keeps Python's float arithmetic and formatting)
+f3dconv/          the Python reference:
   container.py    .f3d ZIP and manifest parsing
   neutron.py      Neutron Meta/Bulk decoder (catalog, parameters, census)
   fusion.py       timeline features, bodies, parameters, B-rep cache

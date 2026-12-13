@@ -64,6 +64,8 @@ pub struct Session {
     pub server_version: String,
     /// the notes of the last call
     pub notes: Vec<String>,
+    /// `$F3DCONV_CMDLOG`: every tool call, one JSON line each
+    log: Option<std::fs::File>,
 }
 
 impl Session {
@@ -102,7 +104,11 @@ impl Session {
             .map_err(|e| ScError(format!("cannot start {cli}: {e}")))?;
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut s = Session { child, stdin, stdout, next: 0, server_version: String::new(), notes: vec![] };
+        let log = std::env::var("F3DCONV_CMDLOG")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        let mut s = Session { child, stdin, stdout, next: 0, server_version: String::new(), notes: vec![], log };
         let init = s.rpc(
             "initialize",
             json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "f3dconv", "version": env!("CARGO_PKG_VERSION")}}),
@@ -145,7 +151,12 @@ impl Session {
     /// An MCP tool by name; null arguments are left out.
     pub fn tool(&mut self, name: &str, args: Value) -> ScResult {
         let args = drop_nulls(args);
-        let r = self.rpc("tools/call", json!({"name": name, "arguments": args}))?;
+        let r = self.rpc("tools/call", json!({"name": name, "arguments": args}));
+        if let Some(f) = self.log.as_mut() {
+            let err = r.as_ref().map(|r| r.get("isError").and_then(|v| v.as_bool()).unwrap_or(false)).unwrap_or(true);
+            let _ = writeln!(f, "{}", json!({"tool": name, "args": args, "err": err}));
+        }
+        let r = r?;
         let is_err = r.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
         if r.get("structuredContent").is_none() && !is_err {
             return Err(ScError(format!(
@@ -198,9 +209,18 @@ impl Drop for Session {
 }
 
 /// A params object without its null members (Python drops `None` values).
+/// A command's parameters as the Python bindings send them: no nulls, and a
+/// parameter named after a Python keyword spelled as SolidCraft names it
+/// (`from_` is `from`).
 fn drop_nulls(v: Value) -> Value {
+    const KW: &[&str] = &["from_", "in_", "is_", "as_", "and_", "or_", "not_", "if_", "else_", "for_", "with_", "lambda_", "global_", "import_", "class_", "def_", "return_", "pass_", "raise_", "del_", "try_", "while_"];
     match v {
-        Value::Object(m) => Value::Object(m.into_iter().filter(|(_, v)| !v.is_null()).collect::<Map<String, Value>>()),
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| if KW.contains(&k.as_str()) { (k[..k.len() - 1].to_string(), v) } else { (k, v) })
+                .collect::<Map<String, Value>>(),
+        ),
         v => v,
     }
 }

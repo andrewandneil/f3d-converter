@@ -154,6 +154,69 @@ pub fn dist(p: &[f64], q: &[f64]) -> f64 {
     hypot(&d)
 }
 
+/// `float(s)` as Python parses a string: surrounding whitespace, a sign,
+/// digits with single underscores between them, "inf"/"infinity"/"nan".
+pub fn py_float(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let low = t.to_ascii_lowercase();
+    let body = low.trim_start_matches(['+', '-']);
+    if low.len() - body.len() > 1 {
+        return None;
+    }
+    if matches!(body, "inf" | "infinity" | "nan") {
+        return t.parse::<f64>().ok().or_else(|| {
+            let neg = low.starts_with('-');
+            let v = if body == "nan" { f64::NAN } else { f64::INFINITY };
+            Some(if neg { -v } else { v })
+        });
+    }
+    if t.contains("__") || t.starts_with('_') || t.ends_with('_') {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'_' && !(i > 0 && bytes[i - 1].is_ascii_digit() && bytes.get(i + 1).map(|c| c.is_ascii_digit()).unwrap_or(false)) {
+            return None;
+        }
+    }
+    let clean: String = t.chars().filter(|c| *c != '_').collect();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')) {
+        return None;
+    }
+    clean.parse::<f64>().ok()
+}
+
+/// Python's `format(x, ".{p}g")`: `p` significant digits, scientific when
+/// the exponent is below -4 or at least `p`, trailing zeros dropped.
+pub fn fmt_g(x: f64, p: usize) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let p = p.max(1);
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    // the exponent after rounding to p significant digits
+    let e = format!("{:.*e}", p - 1, x);
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    if exp < -4 || exp >= p as i32 {
+        let mant = if mant.contains('.') { mant.trim_end_matches('0').trim_end_matches('.') } else { mant };
+        format!("{}e{}{:02}", mant, if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        let digits = (p as i32 - 1 - exp).max(0) as usize;
+        let f = format!("{:.*}", digits, x);
+        if f.contains('.') {
+            f.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            f
+        }
+    }
+}
+
 /// `str(x)` for an integer-valued or general float, as Python prints it.
 pub fn str_f(x: f64) -> String {
     repr(x)
@@ -173,6 +236,18 @@ pub fn round(x: f64, n: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gfmt() {
+        assert_eq!(fmt_g(12.5, 6), "12.5");
+        assert_eq!(fmt_g(-0.000012345678, 6), "-1.23457e-05");
+        assert_eq!(fmt_g(1234567.0, 6), "1.23457e+06");
+        assert_eq!(fmt_g(123456.0, 6), "123456");
+        assert_eq!(fmt_g(0.0001, 6), "0.0001");
+        assert_eq!(fmt_g(3.0, 9), "3");
+        assert_eq!(fmt_g(2.675, 3), "2.67");
+        assert_eq!(fmt_g(999999.5, 6), "1e+06");
+    }
 
     #[test]
     fn hypots() {

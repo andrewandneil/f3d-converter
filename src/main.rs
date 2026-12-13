@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use f3dconv::{container, facerefs, features, fusion, neutron, sab, xref};
+use f3dconv::{container, facerefs, features, fusion, neutron, replay, sab, sc, xref};
 
 #[derive(Parser)]
 #[command(name = "f3dconv", about = "Convert an Autodesk Fusion .f3d to a parametric SolidCraft .sc document")]
@@ -13,6 +13,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Convert an .f3d to a parametric SolidCraft .sc document (Fusion's
+    /// timeline replayed: sketches, features, parameters, names)
+    Convert {
+        f3d: String,
+        /// output .sc path
+        #[arg(short, long)]
+        out: String,
+        /// drive a running SolidCraft (host:port) instead of a headless one
+        #[arg(long)]
+        connect: Option<String>,
+    },
+    /// Decode an .f3d and print its timeline and parameters
+    Inspect { f3d: String },
     /// Internal: dump one decoded layer as JSON (for parity checks)
     #[command(hide = true)]
     Dump { layer: String, f3d: String },
@@ -198,10 +211,51 @@ fn design_json(d: &fusion::Design, bulk: &[u8]) -> Value {
     })
 }
 
+fn inspect(path: &str) -> Result<()> {
+    let d = fusion::load(path)?;
+    println!("source         : {path}");
+    println!("component      : {}", d.component.as_deref().unwrap_or("(root)"));
+    let order = replay::Replay::order_of(&d);
+    println!("timeline       : {} items (Fusion timeline order)", order.len());
+    for (i, k) in order.iter().enumerate() {
+        let f = &d.features[*k];
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .filter(|(k, _)| !["TaperAngle", "TangencyWeight", "countU", "mirrorStitchTolerance"].contains(&k.as_str()))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let mk = f.creates.as_ref().map(|c| format!(" -> {c}")).unwrap_or_default();
+        println!("    {:2}. {:<10}{}  {}", i + 1, f.name(), mk, ps.join(", "));
+    }
+    for e in &d.others {
+        println!("component      : {} ({} items)", e.component.as_deref().unwrap_or("?"), replay::Replay::order_of(e).len());
+    }
+    println!("parameters     : {} named user params", d.params.len());
+    for (n, e) in &d.params {
+        println!("    - {n} = {e}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Dump { layer, f3d } => println!("{}", serde_json::to_string(&dump(&layer, &f3d)?)?),
+        Cmd::Convert { f3d, out, connect } => {
+            // SolidCraft writes the document, and reads the parts' STEP files,
+            // in the output's folder
+            let dir = std::path::absolute(&out)?.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into());
+            let allow = vec![dir];
+            let session = match connect {
+                Some(a) => sc::Session::connect(&a, &allow)?,
+                None => sc::Session::headless(&allow)?,
+            };
+            let rep = replay::run::build(&f3d, &out, session).map_err(|e| anyhow::anyhow!(e))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(rep))?);
+            println!("\nWrote parametric SolidCraft document: {out}");
+        }
+        Cmd::Inspect { f3d } => inspect(&f3d)?,
     }
     Ok(())
 }

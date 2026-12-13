@@ -26,7 +26,8 @@ pub fn norm(a: P3) -> f64 {
 pub fn unit(a: P3) -> P3 {
     let n = norm(a);
     if n != 0.0 {
-        mul(a, 1.0 / n)
+        // x / n, as the Python does (not x * (1 / n))
+        a.map(|x| x / n)
     } else {
         a
     }
@@ -38,8 +39,13 @@ pub fn dist(a: P3, b: P3) -> f64 {
 
 /// Every vertex of a body, and four points round each full circle edge.
 pub fn body_points(b: &Body) -> Vec<P3> {
+    faces_points(&b.faces)
+}
+
+/// `body_points` of a set of faces.
+pub fn faces_points(faces: &[std::rc::Rc<crate::sab::Face>]) -> Vec<P3> {
     let mut pts = Vec::new();
-    for f in &b.faces {
+    for f in faces {
         for lp in &f.loops {
             for (e, _) in lp {
                 pts.push(e.start);
@@ -165,4 +171,29 @@ fn spline_edge_points(e: &Edge, n: usize) -> Vec<P3> {
 
 pub fn arc_mid(e: &Edge) -> P3 {
     arc_points(e, 2)[1]
+}
+
+/// A plane frame: origin, unit x and y, normal (mm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub o: P3,
+    pub x: P3,
+    pub y: P3,
+    pub n: P3,
+}
+
+impl Frame {
+    pub fn new(origin: P3, x: P3, y: P3) -> Frame {
+        let (x, y) = (unit(x), unit(y));
+        Frame { o: origin, x, y, n: cross(x, y) }
+    }
+
+    pub fn to2(&self, p: P3) -> [f64; 2] {
+        let q = sub(p, self.o);
+        [dot(q, self.x), dot(q, self.y)]
+    }
+
+    pub fn to3(&self, uv: [f64; 2]) -> P3 {
+        add(self.o, add(mul(self.x, uv[0]), mul(self.y, uv[1])))
+    }
 }
