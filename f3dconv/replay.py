@@ -3315,7 +3315,15 @@ class Replay:
         users = sorted((g for g in self.D.features if g.kind == "mirror" and not g.face_ref
                         and g.eid in self.mirror_plane), key=lambda g: g.state)
         if not users:
-            self.rep["warnings"].append(f"{f.name}: no use found; skipped")
+            if f.frame is None:
+                self.rep["warnings"].append(f"{f.name}: no use found; skipped")
+                return
+            # where Fusion placed it (how it was defined is not decoded)
+            o, x, y = f.frame
+            self.d.cmd.construct.plane.offset(base={"x_dir": list(x), "y_dir": list(y)},
+                                              through={"point": list(o)}, name=f.name)
+            self.work_planes[f.eid] = f.name
+            self.rep["features"].append(f.name)
             return
         n, dd = self.mirror_plane[users[0].eid]
         pt, body, idx = self.coplanar_face(n, dd, with_index=True)
@@ -3378,10 +3386,13 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"component {self.D.component}: {e}")
         marker = None
-        inserted = False
         here = self.D.component
         subs = {}
+        self._plan_inserts()
         for rp, f in self._merged_order():
+            if f.tpos is not None:
+                # inserted designs, where Fusion's timeline places them
+                self._insert_upto(f.tpos, here)
             while self._hidden_parts and f.tpos is not None and \
                     self._hidden_parts[0][0] < f.tpos and (rp is self or not f.rolled_back):
                 _, occ = self._hidden_parts.pop(0)
@@ -3390,16 +3401,15 @@ class Replay:
                         here = self._enter(self, subs)
                     self._place_tree(occ)
             if f.rolled_back and marker is None:
-                # inserted designs go in before the marker, as computed
-                self.inserts()
-                inserted = True
                 marker = self._last_feature()
             if rp.D.component != here:
                 here = self._enter(rp, subs)
+            ids0 = self._feature_ids()
             if rp is self:
                 self._do(f)
             else:
                 self._do_other(rp, f)
+            self._fold(f, ids0)
         if here != self.D.component and self.D.component:
             try:
                 self.d.cmd.component.activate(component=self.D.component)
@@ -3407,8 +3417,7 @@ class Replay:
                 pass
         for rp in subs.values():
             self.param_renames += rp.param_renames
-        if not inserted:
-            self.inserts()
+        self._insert_upto(None, self.D.component)
         if early:
             try:
                 n0 = self._last_feature() or 0
@@ -3623,45 +3632,73 @@ class Replay:
                     break
         self.claimed_params = claimed
 
-    def inserts(self):
-        """Inserted (XRef) designs: their components in place, their bodies
-        imported from the blobs Fusion keeps (as STEP; SolidCraft does not
-        read ASM). Only the active configuration's, under the timeline's
-        component."""
+    def _plan_inserts(self):
+        """Inserted (XRef) designs: their components, their bodies imported
+        from the blobs Fusion keeps (as STEP; SolidCraft does not read ASM),
+        each at the timeline position of the item that places it, under
+        the component (this timeline's, or a copy's) it sits in."""
         import tempfile
         from . import container, xref
+        self._ins_pending = []
+        self.rep.setdefault("inserted", [])
         try:
             bulk = container.open_f3d(self.D.path).design.bulk
             placed = xref.find(bulk)
+            occs = xref.tree(bulk)
+            at = xref.created_at(bulk, occs)
         except Exception as e:  # noqa: BLE001
             self.rep["warnings"].append(f"inserted designs: {e}")
             return
-        top = self.D.component
-        placed = [p for p in placed if p.ancestors and (top is None or p.ancestors[0] == top)]
+        tops = [self.D.component] + [E.component for E in (self.D.others or [])]
+        tops = [t for t in tops if t]
+        placed = [p for p in placed if p.ancestors and (not tops or p.ancestors[0] in tops)]
         if not placed:
             return
-        # a folder the session may read: beside the output (removed after)
         tmp = tempfile.mkdtemp(prefix=".f3dconv-xref-", dir=getattr(self, "work_dir", None))
         self.tmp_dirs = getattr(self, "tmp_dirs", []) + [tmp]
         try:
-            steps = xref.write_steps(self.D.path, placed, tmp)
+            self._ins_steps = xref.write_steps(self.D.path, placed, tmp)
         except Exception as e:  # noqa: BLE001
             self.rep["warnings"].append(f"inserted designs: {e}")
             return
-        # where each component is in SolidCraft (world, cm): an empty one is
-        # made where its parent is
-        world = {top: xref.IDENTITY} if top else {}
-        done = []
-        for p in placed:
+        pos_of = {}
+        for o in occs:
+            if o.shown and at.get(o.occ) is not None:
+                pos_of.setdefault(o.comp, at[o.occ])
+        k_of = {}
+        out = []
+        for p in placed:          # parents first
+            k = pos_of.get(p.comp)
+            if k is None:
+                # placed with its parent (inside the inserted design)
+                k = k_of.get(p.ancestors[-1], math.inf)
+            k_of[p.name] = k
+            out.append((k, len(p.ancestors), p))
+        out.sort(key=lambda t: (t[0], t[1]))
+        self._ins_pending = [(k, p) for k, _, p in out]
+        self._ins_world = {t: xref.IDENTITY for t in tops} if tops else {}
+
+    def _insert_upto(self, tpos, here):
+        """Place the inserted designs Fusion's timeline places before tpos
+        (None: all that are left), then go back to the component `here`."""
+        from . import xref
+        pend = getattr(self, "_ins_pending", None)
+        if not pend:
+            return
+        world = self._ins_world
+        moved = False
+        while pend and (tpos is None or pend[0][0] < tpos):
+            _, p = pend.pop(0)
             parent = p.ancestors[-1]
             if parent not in world:
                 self.rep["warnings"].append(f"{p.name}: its parent {parent} was not made")
                 continue
             m = xref.mat_mul(xref.mat_inv(world[parent]), p.matrix)
             mat = [[m[4 * r], m[4 * r + 1], m[4 * r + 2], m[4 * r + 3] * 10] for r in range(3)]
+            moved = True
             try:
-                if p.comp in steps:
-                    path, wrote, skipped = steps[p.comp]
+                if p.comp in self._ins_steps:
+                    path, wrote, skipped = self._ins_steps[p.comp]
                     # a STEP file goes into the active component
                     self.d.cmd.component.activate(component=parent)
                     self.d.cmd.file.insert_step(path=path, name=p.name, matrix=mat,
@@ -3672,15 +3709,39 @@ class Replay:
                 else:
                     self.d.cmd.component.create(name=p.name, parent=parent, activate=False)
                     world[p.name] = world[parent]
-                done.append(p.name)
+                self.rep["inserted"].append(p.name)
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"{p.name}: {str(e)[:160]}")
-        if top:
+        if moved and here:
             try:
-                self.d.cmd.component.activate(component=top)
+                self.d.cmd.component.activate(component=here)
             except Exception:  # noqa: BLE001
                 pass
-        self.rep["inserted"] = done
+
+    def _feature_ids(self):
+        try:
+            tl = self.d.inspect_design(measure=False, sketches=False).get("timeline") or []
+            return {t["id"] for t in tl}
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _fold(self, f, ids0):
+        """One Fusion feature is one item in its timeline: the steps SolidCraft
+        takes to build it (tool bodies, trims, a face's sketch) go in a
+        folder named after it."""
+        if ids0 is None:
+            return
+        ids1 = self._feature_ids()
+        if ids1 is None:
+            return
+        new = sorted(ids1 - ids0)
+        if len(new) < 2:
+            return
+        try:
+            self.d.cmd.timeline.group(name=f.name, features=new)
+            self.rep.setdefault("folders", []).append(f.name)
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"{f.name}: its steps not put in a folder ({str(e)[:120]})")
 
     def _last_feature(self):
         """How many features SolidCraft's timeline holds now, or None."""

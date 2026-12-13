@@ -57,6 +57,7 @@ class Feature:
     suppressed: bool = False
     tpos: int | None = None           # position in the timeline list
     rolled_back: bool = False         # after the timeline marker
+    frame: tuple | None = None        # work plane: (origin mm, x_dir, y_dir)
 
     @property
     def name(self):
@@ -455,6 +456,7 @@ def load(path: str, component_list=None, marker_at=None) -> Design:
     except Exception:  # noqa: BLE001
         pnames = {}
     _bind_feature_params(bulk, feats, sketches, pnames)
+    _work_plane_frames(bulk, feats)
     blobs = _component_blobs(bulk, comp) if component_list is not None and comp else None
     marker = max((f.tpos for f in feats if f.tpos is not None and f.state is not None),
                  default=None) if marker_at is None else marker_at
@@ -467,6 +469,40 @@ def load(path: str, component_list=None, marker_at=None) -> Design:
             except Exception:  # noqa: BLE001 - that component is left out
                 continue
     return D
+
+
+def _work_plane_frames(bulk, feats):
+    """A work plane's placed frame: its primary record refers to a record
+    (class 306) holding a 4x4, row-major, in cm; its columns are the
+    plane's x and y directions, normal and origin."""
+    import struct
+    from .sketchdb import Records
+    R = None
+    for f in feats:
+        if f.kind != "work_plane" or f.rec is None:
+            continue
+        R = R or Records(bulk)
+        body = R.body(f.rec)
+        if body is None:
+            continue
+        for q in range(11, len(body) - 9):
+            if body[q] != 1:
+                continue
+            r = struct.unpack_from("<Q", body, q + 1)[0]
+            first = R.first(r)
+            if not first or first[0] != "306":
+                continue
+            tb = R.body(r)
+            if tb is None or len(tb) < 66 + 128:
+                continue
+            m = [struct.unpack_from("<d", tb, 66 + 8 * k)[0] for k in range(16)]
+            if m[15] != 1.0 or m[12] != 0 or m[13] != 0 or m[14] != 0:
+                continue
+            x, y = (m[0], m[4], m[8]), (m[1], m[5], m[9])
+            if abs(norm(x) - 1) > 1e-6 or abs(norm(y) - 1) > 1e-6:
+                continue
+            f.frame = ((m[3] * 10, m[7] * 10, m[11] * 10), x, y)
+            break
 
 
 def _other_timelines(bulk, every, mine):
