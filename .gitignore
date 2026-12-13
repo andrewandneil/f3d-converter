@@ -12,3 +12,6 @@ build/
 *.stp
 *.smb
 *.smbh
+
+# Rust build output
+target/
