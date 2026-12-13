@@ -17,6 +17,8 @@ STEP. It replays Fusion's timeline from the F3D alone, with the same:
   (each replayed from its own history), inserted designs placed at the
   timeline position that inserts them, and parts Fusion keeps hidden, placed
   hidden
+- **physical materials** (matched to SolidCraft's by name: steel stays
+  steel, so mass matches)
 - **user parameters** with their expressions and dependencies
 - **feature inputs**, also named as in Fusion (extrude distances, fillet radii,
   one- and two-distance chamfers, mirrors, work planes, offset faces)

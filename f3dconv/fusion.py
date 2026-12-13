@@ -474,6 +474,75 @@ def load(path: str, component_list=None, marker_at=None) -> Design:
     return D
 
 
+def design_material(bulk, feats):
+    """The material asset id ("PrismMaterial-018") of the bodies a timeline
+    makes: the one its body records (in its features' spans) name most."""
+    import collections
+    spans = [f for f in feats if f.offset >= 0 and f.end > f.offset]
+    if not spans:
+        return None
+    lo, hi = min(f.offset for f in spans), max(f.end for f in spans)
+    seen = collections.Counter()
+    for f in spans:
+        for _, x in _utf16_strings(bulk, f.offset, f.end):
+            if re.fullmatch(r"PrismMaterial-\d+", x):
+                seen[x] += 1
+    return seen.most_common(1)[0][0] if seen else None
+
+
+def material_names(path):
+    """{asset id ("PrismMaterial-018", "Prism-256"): [its strings]} from the
+    design's material assets (.protein ZIPs). Their definition properties
+    are length-prefixed strings: the id twice, its category ("Metal",
+    "Metal/Steel"), then a description or "Default", then its name ("Steel,
+    mill finish", "Steel - satin")."""
+    import io
+    import struct
+    import zipfile
+    out = {}
+    try:
+        z = zipfile.ZipFile(path)
+    except Exception:  # noqa: BLE001
+        return out
+    for n in z.namelist():
+        if not n.endswith(".protein"):
+            continue
+        try:
+            zz = zipfile.ZipFile(io.BytesIO(z.read(n)))
+        except Exception:  # noqa: BLE001
+            continue
+        for m in zz.namelist():
+            if not m.endswith("DefinitionIteratorProperties.bin"):
+                continue
+            raw = zz.read(m)
+            toks = []
+            q = 0
+            while q + 4 <= len(raw):
+                k = struct.unpack_from("<I", raw, q)[0]
+                body = raw[q + 4:q + 4 + k]
+                if 2 <= k <= 120 and len(body) == k and all(0x20 <= c < 0x7f for c in body):
+                    toks.append(body.decode())
+                    q += 4 + k
+                else:
+                    q += 1
+            for t in range(len(toks) - 1):
+                a = toks[t]
+                if toks[t + 1] == a and re.fullmatch(r"Prism(Material)?-\d+", a) and a not in out:
+                    out[a] = toks[t + 2:t + 6]
+    return out
+
+
+def material_name(cands, known):
+    """The name in `known` (SolidCraft's materials or appearances) that one of
+    an asset's strings names: whole, or up to its first comma."""
+    low = {k.lower(): k for k in known}
+    for c in cands or []:
+        for x in (c, c.split(",")[0], c.split("/")[-1]):
+            if x.strip().lower() in low:
+                return low[x.strip().lower()]
+    return None
+
+
 def _work_plane_frames(bulk, feats, sketches=None):
     """A work plane's placed frame: its primary record refers to a record
     (class 306) holding a 4x4, row-major, in cm; its columns are the

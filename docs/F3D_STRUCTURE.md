@@ -654,7 +654,16 @@ record is then an appearance id, not a name.
   - browser-tree UI state;
   - no readable names.
 - **`Previews/small.png`:** the thumbnail.
-- **`ProteinAssets`:** materials and appearances, each a nested ZIP.
+- **`ProteinAssets`:** materials and appearances, each a nested ZIP. Its
+  `AssetData/DefinitionIteratorProperties.bin` is a run of length-prefixed
+  (u32) ASCII strings; each asset appears as its id twice
+  (`PrismMaterial-018`, `Prism-256`), its category (`Metal`,
+  `Metal/Steel`), a description or `Default`, then its name (`Steel, mill
+  finish`, `Steel - satin`). A body record names its physical material by
+  that id (`PrismMaterial-018`), and the material's appearance as
+  `<material>_physmat_aspects:<appearance>`. Per-face and per-body
+  appearance overrides are keyed `0_<entity id>` in the ACT segment; their
+  values are not decoded yet.
 
 ---
 

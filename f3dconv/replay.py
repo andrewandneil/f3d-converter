@@ -3533,6 +3533,7 @@ class Replay:
                     marker += n1 - n0
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"parts placed before the component: {str(e)[:160]}")
+        self._materials([self] + list(subs.values()))
         self._recompute_check()
         if marker is not None:
             # Fusion's timeline marker: the features after it are in the
@@ -3543,6 +3544,41 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
+
+    def _materials(self, replays):
+        """Each timeline's bodies get the physical material its body records
+        name (Fusion's asset, matched to SolidCraft's by name)."""
+        from . import container
+        try:
+            bulk = container.open_f3d(self.D.path).design.bulk
+            names = F.material_names(self.D.path)
+            known = [m["name"] for m in self.d.cmd.material.list().get("materials", [])]
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"materials not read ({str(e)[:120]})")
+            return
+        n = self._last_feature()
+        try:
+            self.d.cmd.timeline.roll_to(position=n)
+        except Exception:  # noqa: BLE001
+            pass
+        for rp in replays:
+            mid = F.design_material(bulk, rp.D.features)
+            if not mid:
+                continue
+            mat = F.material_name(names.get(mid), known)
+            if mat is None:
+                self.rep["warnings"].append(
+                    f"{rp.D.component or 'design'}: material {mid} "
+                    f"({', '.join(names.get(mid) or [])}) has no match here; left as default")
+                continue
+            bodies = rp.bodies()
+            if not bodies:
+                continue
+            try:
+                self.d.cmd.material.assign(bodies=bodies, material=mat)
+                self.rep.setdefault("materials", {})[rp.D.component or "design"] = mat
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"material {mat}: {str(e)[:120]}")
 
     def _recompute_check(self):
         """Recompute the whole timeline from its start, as reopening the
