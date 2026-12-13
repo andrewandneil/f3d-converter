@@ -46,3 +46,17 @@ def test_step_spline_surface():
     text = "\n".join(b.w.lines)
     assert "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((" in text and not flip
     assert "(2,2),(2,2),(0.,1.0),(0.,1.0)" in text
+
+
+def test_bs3_surface_rational():
+    # nurbs carries the rational directions after the degrees
+    # (an end knot's multiplicity is the degree)
+    t = [("id", "nurbs"), 1, 1, ("id", "both"), 0, 0, 0, 0, 2, 2,
+         0.0, 1, 1.0, 1, 0.0, 1, 1.0, 1]
+    for p in [(0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.5), (0.0, 1.0, 0.0, 1.0),
+              (1.0, 1.0, 0.0, 0.5)]:
+        t += list(p)
+    t += [0.0]
+    du, dv, uk, vk, poles, weights = _model()._bs3_surface(t, 0)
+    assert (du, dv) == (1, 1) and len(poles) == 2 and len(poles[0]) == 2
+    assert weights == [[1.0, 1.0], [0.5, 0.5]]

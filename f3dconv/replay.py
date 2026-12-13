@@ -1837,6 +1837,133 @@ class Replay:
         return out
 
     def _chamfer_refs(self, f):
+        """Chamfer the edges Fusion's edge recipes name; where SolidCraft
+        refuses (the bevel's contact line runs off a short face, which
+        Fusion's runs past), the edges it accepts natively and the rest as
+        Fusion's bevel, a triangle cut along each edge."""
+        try:
+            return self._chamfer_refs_native(f)
+        except Exception as e:  # noqa: BLE001
+            if "not supported" not in str(e) and "SMLib" not in str(e):
+                raise
+            return self._chamfer_emulate(f, e)
+
+    def _chamfer_emulate(self, f, err):
+        rec = self._recipe_edges(f)
+        picks = [q for q, _ in rec]
+        fl_of = {tuple(q): fl for q, fl in rec}
+        two = "Distance" not in f.params
+        d1 = _num(f.params["Distance 1"] if two else f.params["Distance"])
+        d2 = _num(f.params["Distance 2"]) if two else d1
+        base = {"distance": _mag(f.params["Distance 1"] if two else f.params["Distance"]),
+                "tangent_chain": False}
+        if two:
+            base["distance2"] = _mag(f.params["Distance 2"])
+        ok = []
+        for q in picks:
+            for flip in ((False, True) if two else (False,)):
+                if self._dry("solid.chamfer", {"edges": [q], **base, "flip": flip}):
+                    ok.append((q, flip))
+                    break
+        # one flip for every edge SolidCraft takes: the commonest
+        if ok:
+            fl = sum(1 for _, x in ok if x) * 2 > len(ok)
+            ok = [q for q, x in ok if x == fl]
+            while ok and not self._dry("solid.chamfer", {"edges": ok, **base, "flip": fl}):
+                ok.pop()
+        rest = [q for q in picks if q not in ok]
+        ends = self._edge_ends(picks)
+        plans = [(q, self._chamfer_shape(q, d1, d2, fl_of.get(tuple(q)), ends)) for q in rest]
+        if not all(pl for _, pl in plans) and not ok:
+            raise err
+        if ok:
+            self.d.cmd.solid.chamfer(edges=ok, name=f.name, **base, flip=fl)
+        k, left = 0, []
+        for i, (q, pl) in enumerate(plans):
+            if not pl:
+                left.append(q)
+                continue
+            nm = f.name if not ok and k == 0 else f"{f.name} ({k + (2 if ok else 1)})"
+            cp = self.d.cmd.edit.checkpoint()["checkpoint"]
+            try:
+                self._chamfer_by_profile(nm, pl)
+                k += 1
+            except Exception as e2:  # noqa: BLE001
+                self.d.cmd.edit.restore_checkpoint(checkpoint=cp)
+                left.append(q)
+                self.rep["warnings"].append(f"{f.name}: Fusion's bevel of the edge at "
+                                            f"{[round(c, 3) for c in q]} not built "
+                                            f"({str(e2)[:160]})")
+        if k:
+            self.rep["warnings"].append(
+                f"{f.name}: {k} edge(s) SolidCraft cannot chamfer (the bevel runs past a short "
+                f"face) built as Fusion's bevel, a triangle cut along the edge")
+        if left:
+            self.rep["warnings"].append(f"{f.name}: {len(left)} of {len(picks)} edges left "
+                                        f"sharp: {[[round(c, 3) for c in q] for q in left]}")
+        self.rep["features"].append(f.name)
+        self.rep.setdefault("edges", {})[f.name] = ok + [q for q, pl in plans if pl]
+        return True
+
+    def _chamfer_shape(self, q, d1, d2, first_lower, ends):
+        """Fusion's bevel of the straight edge at q between two planes:
+        (mid, along, T1, T2, body, start plane, end plane), T1 on Fusion's
+        first face (the one facing up less when first_lower)."""
+        es, body = self._chain_edges([q])
+        if not es:
+            return None
+        e, fa, fb = es[0]
+        if not (fa.get("plane_normal") and fb.get("plane_normal")):
+            return None
+        a, b, m = tuple(e["start"]), tuple(e["end"]), tuple(e["mid"])
+        u = unit(sub(b, a))
+        if norm(cross(sub(m, a), u)) > 1e-6:
+            return None
+        na, nb = unit(tuple(fa["plane_normal"])), unit(tuple(fb["plane_normal"]))
+        if first_lower is not None and (na[2] < nb[2] - 1e-9) != first_lower:
+            fa, fb, na, nb = fb, fa, nb, na
+        ws = []
+        for n in (na, nb):
+            w = unit(cross(n, u))
+            if not self._inside(body, sub(add(m, mul(w, 0.05)), mul(n, 0.01))):
+                w = mul(w, -1)
+            ws.append(w)
+        # a convex edge only: the bevel takes material away
+        if not self._inside(body, add(m, mul(add(ws[0], ws[1]), 0.01))):
+            return None
+        T1, T2 = add(m, mul(ws[0], d1)), add(m, mul(ws[1], d2))
+        others = [x for x in ends if norm(sub(x[2], m)) > 1e-3]
+        pa = self._round_end(body, a, mul(u, -1), others, (fa, fb))
+        pb = self._round_end(body, b, u, others, (fa, fb))
+        return (m, u, T1, T2, body, pa, pb)
+
+    def _chamfer_by_profile(self, name, pl):
+        m, u, T1, T2, body, pa, pb = pl
+        xd = unit(sub(T1, m))
+        yd = cross(u, xd)
+
+        def to2(w):
+            q = sub(w, m)
+            return [round(dot(q, xd), 9), round(dot(q, yd), 9)]
+        sk = f"{name} profile"
+        self._free_name(sk)
+        cmd = self.d.cmd.sketch
+        cmd.create(plane={"origin": list(m), "x_dir": list(xd), "y_dir": list(yd)}, name=sk)
+        l1 = cmd.line(points=[to2(T1), to2(m)], infer=False, connect=False)["created"]["curves"][0]
+        l2 = cmd.line(points=[f"{l1}.end", to2(T2)], infer=False, connect=False)["created"]["curves"][0]
+        cmd.line(points=[f"{l2}.end", f"{l1}.start"], infer=False, connect=False)
+        cmd.finish()
+        seed = mul(add(add(sub(T1, m), sub(T2, m)), (0, 0, 0)), 1 / 3)
+        ext = {"from_": {"plane": {"origin": list(pa[0]), "normal": list(pa[1])}},
+               "to": {"plane": {"origin": list(pb[0]), "normal": list(pb[1])}}}
+        self.d.cmd.solid.extrude(sketch=sk, profiles=[{"point": to2(add(m, seed))}], **ext,
+                                 operation="cut", name=name)
+        w = str(self.d.cmd.timeline.inspect(feature=name).get("warning") or "")
+        if "no material" in w:
+            raise RuntimeError("it removes no material")
+        self.rep["features"].append(name)
+
+    def _chamfer_refs_native(self, f):
         """Chamfer the edges Fusion's edge recipes name. Fusion's first
         distance runs along the recipe's first face; SolidCraft's along the
         face that faces up most unless flipped."""
@@ -2474,6 +2601,30 @@ class Replay:
                 body=body, points=[list(P)])["results"][0]["class"] == "inside"
         except Exception:  # noqa: BLE001
             return True
+
+    def _drop_new_bodies(self, name, before):
+        """A Fusion fillet or chamfer makes no body. One that its emulation
+        left (material cut off from the body by the round, which Fusion's
+        ball takes; a piece of a trimmed tool, in air) is cut away whole by
+        a box around it, aimed at it alone."""
+        try:
+            new = [b for b in self.d.measure()["bodies"] if b["name"] not in before]
+        except Exception:  # noqa: BLE001
+            return
+        for i, b in enumerate(new):
+            mn, mx = b["bbox"]["min"], b["bbox"]["max"]
+            lo = [c - 0.5 for c in mn]
+            try:
+                self.d.cmd.solid.box(corner=lo, length=mx[0] - mn[0] + 1,
+                                     width=mx[1] - mn[1] + 1, height=mx[2] - mn[2] + 1,
+                                     operation="cut", targets=[b["name"]],
+                                     name=f"{name} (leftover {i + 1})")
+                self.rep["warnings"].append(
+                    f"{name}: its emulation left a separate piece ({b.get('volume_mm3', 0):.3f} "
+                    f"mm3) that Fusion's makes none of; cut away")
+            except Exception as e:  # noqa: BLE001
+                self.rep["warnings"].append(f"{name}: leftover piece {b['name']} not "
+                                            f"removed ({str(e)[:120]})")
 
     def _end_tangent(self, mid, t):
         """The exact tangent of the model edge through mid at its start
@@ -3137,10 +3288,12 @@ class Replay:
                     self.sketch(f)
                 elif f.kind == "extrude":
                     self.extrude(f)
-                elif f.kind == "fillet":
-                    self.fillet(f)
-                elif f.kind == "chamfer":
-                    self.chamfer(f)
+                elif f.kind in ("fillet", "chamfer"):
+                    before = set(self.bodies())
+                    try:
+                        (self.fillet if f.kind == "fillet" else self.chamfer)(f)
+                    finally:
+                        self._drop_new_bodies(f.name, before)
                 elif f.kind == "work_plane":
                     self.work_plane(f)
                 elif f.kind == "mirror":

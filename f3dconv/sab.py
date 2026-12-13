@@ -402,18 +402,23 @@ class Model:
         return s
 
     def _bs3_surface(self, t, k):
-        """nubs|nurbs du dv u-closure v-closure u-singular v-singular
-        (number of u knots) (number of v knots) (knot, multiplicity)...
-        poles along u for each v (x, y, z[, w])."""
+        """nubs|nurbs du dv [rational directions, nurbs] u-closure
+        v-closure u-singular v-singular (number of u knots) (number of v
+        knots) (knot, multiplicity)... poles along u for each v (x, y,
+        z[, w])."""
         try:
             rational = t[k][1] == "nurbs"
-            ints = t[k + 1:k + 9]
+            q = k + 3
+            # a rational one names its rational directions (u, v, both)
+            if rational and isinstance(t[q], tuple):
+                q += 1
+            ints = list(t[k + 1:k + 3]) + list(t[q:q + 6])
             if not all(isinstance(x, int) and not isinstance(x, (bool, Ref)) for x in ints):
                 return None
             du, dv, _, _, _, _, nku, nkv = ints
             if du < 1 or dv < 1 or nku < 2 or nkv < 2:
                 return None
-            q = k + 9
+            q += 6
             kn = []
             for n in (nku, nkv):
                 ks = []
