@@ -2564,7 +2564,10 @@ class Replay:
                     s += 0.25
                 if last is None:
                     continue
-                L = last + 0.5
+                # on past the last material found: the corner empties where
+                # the next edge crosses the line the cylinder touches the
+                # flat face along, a little beyond the last sample
+                L = last + r
                 out.append((C, d, m1, m2, True, 0.0, L, body, (0.0, 0.0),
                             (C, mul(d, -1)), (add(C, mul(d, L)), d), X))
         return out
