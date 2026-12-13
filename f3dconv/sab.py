@@ -349,10 +349,105 @@ class Model:
                 s = Surface("torus", self._s(self.f(r, 0)), tuple(self.f(r, 1)))
                 s.major_r = float(self.f(r, 2)) * self.scale
                 s.minor_r = float(self.f(r, 3)) * self.scale
+            elif r.type == "spline-surface":
+                s = self._splsurf(r)
             else:
                 s = Surface(r.type)
             self._surfs[r.index] = s
         return self._surfs[r.index]
+
+    def _block(self, t, i0):
+        """The sub-type block opening at t[i0], following '{ ref n }'."""
+        for _ in range(8):
+            if (i0 + 2 < len(t) and isinstance(t[i0 + 1], tuple)
+                    and t[i0 + 1][1] == "ref"):
+                subs = self._subtypes()
+                n = int(t[i0 + 2])
+                if not 0 <= n < len(subs):
+                    return None
+                t, i0 = subs[n]
+            else:
+                return t, i0
+        return None
+
+    def _splsurf(self, r):
+        """A spline surface: the B-spline (nubs / nurbs) ACIS keeps for it
+        (exact for an exact one, its fit for a procedural one: the surface
+        Fusion writes to STEP). Its own, not one of a surface it is made
+        from: the last at the block's own depth."""
+        t = r.tokens
+        if "{" not in t:
+            return Surface(r.type)
+        blk = self._block(t, t.index("{"))
+        if blk is None:
+            return Surface(r.type)
+        t, i0 = blk
+        depth, best = 0, None
+        for k in range(i0, len(t)):
+            x = t[k]
+            if x == "{":
+                depth += 1
+            elif x == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif depth == 1 and isinstance(x, tuple) and len(x) == 2 and \
+                    x[1] in ("nubs", "nurbs"):
+                got = self._bs3_surface(t, k)
+                if got is not None:
+                    best = got
+        s = Surface("spline" if best else r.type)
+        if best:
+            s.du, s.dv, s.uknots, s.vknots, s.poles, s.weights = best
+        return s
+
+    def _bs3_surface(self, t, k):
+        """nubs|nurbs du dv u-closure v-closure u-singular v-singular
+        (number of u knots) (number of v knots) (knot, multiplicity)...
+        poles along u for each v (x, y, z[, w])."""
+        try:
+            rational = t[k][1] == "nurbs"
+            ints = t[k + 1:k + 9]
+            if not all(isinstance(x, int) and not isinstance(x, (bool, Ref)) for x in ints):
+                return None
+            du, dv, _, _, _, _, nku, nkv = ints
+            if du < 1 or dv < 1 or nku < 2 or nkv < 2:
+                return None
+            q = k + 9
+            kn = []
+            for n in (nku, nkv):
+                ks = []
+                for _ in range(n):
+                    if type(t[q]) is not float or not isinstance(t[q + 1], int):
+                        return None
+                    ks += [float(t[q])] * int(t[q + 1])
+                    q += 2
+                kn.append([ks[0]] + ks + [ks[-1]])
+            npu, npv = len(kn[0]) - du - 1, len(kn[1]) - dv - 1
+            if npu < 1 or npv < 1:
+                return None
+            w = 4 if rational else 3
+            grid, wts = [], []
+            for j in range(npv):
+                row, wr = [], []
+                for i in range(npu):
+                    v = t[q:q + w]
+                    if len(v) < w or not all(type(x) is float for x in v):
+                        return None
+                    row.append(self._s(v[:3]))
+                    if rational:
+                        wr.append(float(v[3]))
+                    q += w
+                grid.append(row)
+                wts.append(wr)
+            if q >= len(t) or type(t[q]) is not float:
+                return None
+            # poles[i][j]: i along u, j along v
+            poles = [[grid[j][i] for j in range(npv)] for i in range(npu)]
+            weights = [[wts[j][i] for j in range(npv)] for i in range(npu)] if rational else None
+            return du, dv, kn[0], kn[1], poles, weights
+        except (IndexError, TypeError, ValueError):
+            return None
 
     def point(self, vref):
         v = self.rec(vref)

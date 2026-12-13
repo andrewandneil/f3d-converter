@@ -4,9 +4,11 @@ Fusion embeds the final bodies of an inserted (XRef) design as ASM blobs.
 SolidCraft reads B-reps from STEP, so those bodies are written out as STEP:
 the same faces, edges and vertices, on exact surfaces and curves.
 
-Covered: planes, cylinders, cones, spheres, tori; lines, circles, ellipses
-and exact B-spline curves. A body with any other surface (a spline surface,
-an elliptical cone) is left out and named in `skipped`.
+Covered: planes, cylinders, cones, spheres, tori, spline surfaces (the
+B-spline ACIS keeps for each: exact, or the fit of a procedural one, as
+Fusion's own STEP export has it); lines, circles, ellipses and B-spline
+curves. A body with any other surface (an elliptical cone) is left out and
+named in `skipped`.
 
 Orientation: STEP's elementary surfaces have fixed normals (away from the
 axis or centre); ACIS marks an inward one with a negative cone cosine or a
@@ -182,7 +184,33 @@ class _Body:
             ax = w.axis2(self.P(s.point), self.V(s.normal), self.V(x))
             return (w.add(f"TOROIDAL_SURFACE('',{ax},{w.f(abs(s.major_r))},"
                           f"{w.f(abs(s.minor_r))})"), s.minor_r < 0)
+        if s.kind == "spline":
+            return self._bsurface(s), False
         raise Unsupported(f"surface {s.kind}")
+
+    def _bsurface(self, s):
+        w = self.w
+
+        def km(knots):
+            ks, mult = [], []
+            for k in knots:
+                if ks and abs(k - ks[-1]) < 1e-12:
+                    mult[-1] += 1
+                else:
+                    ks.append(k)
+                    mult.append(1)
+            return "(%s)" % ",".join(str(m) for m in mult), "(%s)" % ",".join(w.f(k) for k in ks)
+        grid = "(%s)" % ",".join("(%s)" % ",".join(w.point(self.P(p)) for p in row)
+                                 for row in s.poles)
+        (mu, ku), (mv, kv) = km(s.uknots), km(s.vknots)
+        if not s.weights:
+            return w.add(f"B_SPLINE_SURFACE_WITH_KNOTS('',{s.du},{s.dv},{grid},.UNSPECIFIED.,"
+                         f".F.,.F.,.F.,{mu},{mv},{ku},{kv},.UNSPECIFIED.)")
+        wt = "(%s)" % ",".join("(%s)" % ",".join(w.f(x) for x in row) for row in s.weights)
+        return w.add(f"(BOUNDED_SURFACE() B_SPLINE_SURFACE({s.du},{s.dv},{grid},.UNSPECIFIED.,"
+                     f".F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS({mu},{mv},{ku},{kv},"
+                     f".UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() "
+                     f"RATIONAL_B_SPLINE_SURFACE({wt}) REPRESENTATION_ITEM('') SURFACE())")
 
     def edge(self, e):
         if e.index not in self.edges:
