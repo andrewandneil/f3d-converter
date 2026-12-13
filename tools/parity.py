@@ -8,7 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from f3dconv import container, fusion, neutron, sab  # noqa: E402
+from f3dconv import container, fusion, neutron, sab, xref  # noqa: E402
 
 
 def r6(x):
@@ -60,7 +60,35 @@ def dump(layer, path):
         v = design_json(D, c.design.bulk)
         v["materials"] = fusion.material_names(path)
         return v
+    if layer == "xref":
+        import shutil
+        import tempfile
+        b = c.design.bulk
+        placed = xref.find(b)
+        occs = xref.tree(b)
+        at = xref.created_at(b, occs)
+        d = tempfile.mkdtemp()
+        todo = [xref.Placed(o.comp, o.name, [], None, o.guid) for o in occs]
+        w = xref.write_steps(path, todo, d)
+        steps = {}
+        for k in sorted(w):
+            pth, wr, sk = w[k]
+            text = open(pth, encoding="ascii").read()
+            steps[str(k)] = [len(text), fnv(text), wr, [list(x) for x in sk]]
+        shutil.rmtree(d)
+        return {"placed": [[p.comp, p.name, p.ancestors, [r6(x) for x in p.matrix], p.guid] for p in placed],
+                "tree": [[o.occ, o.comp, o.name, o.parent, [r6(x) for x in o.local] if o.local else None, o.shown,
+                          o.guid, at.get(o.occ)] for o in occs],
+                "steps": steps}
     raise SystemExit(f"unknown layer {layer}")
+
+
+def fnv(s):
+    h = 0xcbf29ce484222325
+    for ch in s.encode():
+        h ^= ch
+        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
 
 
 def p3(p):

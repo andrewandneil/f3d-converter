@@ -405,9 +405,9 @@ pub fn curve_kind(r: &[u8], t: usize) -> Option<&'static str> {
         return None;
     }
     let (a, b) = (&ds[3..6], &ds[6..9]);
-    let na = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    let nb = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
-    let ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let na = crate::pyfmt::hypot(a);
+    let nb = crate::pyfmt::hypot(b);
+    let ab = crate::pyfmt::sum([a[0] * b[0], a[1] * b[1], a[2] * b[2]]);
     if (nb - 1.0).abs() < 1e-9 && na > 1e-12 && (ab.abs() - na).abs() < 1e-9 * na.max(1.0) {
         return Some("line");
     }
@@ -933,6 +933,7 @@ pub fn load_sketches_with(rs: &Records, sketch_ids: &[u64]) -> IndexMap<u64, Ske
     out
 }
 
+/// `math.dist`
 pub fn dist(a: P2, b: P2) -> f64 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+    crate::pyfmt::dist(&[a.0, a.1], &[b.0, b.1])
 }

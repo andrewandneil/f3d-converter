@@ -4,8 +4,9 @@ use std::f64::consts::PI;
 
 use crate::sab::{Body, Curve, Edge, Face, P3};
 
+/// `sum(x * y ...)` as Python computes it
 pub fn dot(a: P3, b: P3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    crate::pyfmt::sum([a[0] * b[0], a[1] * b[1], a[2] * b[2]])
 }
 pub fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -30,8 +31,9 @@ pub fn unit(a: P3) -> P3 {
         a
     }
 }
+/// `math.dist`
 pub fn dist(a: P3, b: P3) -> f64 {
-    norm(sub(a, b))
+    crate::pyfmt::dist(&a, &b)
 }
 
 /// Every vertex of a body, and four points round each full circle edge.

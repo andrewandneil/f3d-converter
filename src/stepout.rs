@@ -56,7 +56,7 @@ impl W {
     }
 
     fn dir(&mut self, v: P3) -> String {
-        let mut n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let mut n = pyfmt::sum([v[0] * v[0], v[1] * v[1], v[2] * v[2]]).sqrt();
         if n == 0.0 {
             n = 1.0;
         }
@@ -77,7 +77,7 @@ fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn dot(a: P3, b: P3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    pyfmt::sum([a[0] * b[0], a[1] * b[1], a[2] * b[2]])
 }
 fn cross(a: P3, b: P3) -> P3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
@@ -85,8 +85,9 @@ fn cross(a: P3, b: P3) -> P3 {
 fn norm(a: P3) -> f64 {
     dot(a, a).sqrt()
 }
+/// `sum((x - y) ** 2 ...) ** 0.5`, as the Python writes it
 fn dist(a: P3, b: P3) -> f64 {
-    norm(sub(a, b))
+    pyfmt::sum((0..3).map(|i| (a[i] - b[i]).powi(2))).powf(0.5)
 }
 
 /// x made perpendicular to z (any perpendicular if x is parallel).
@@ -474,7 +475,7 @@ fn xform(model: &Model, body_index: usize) -> Option<Xf> {
         return None;
     }
     // ACIS: row vectors, p' = p * R * s + t
-    Some(Box::new(move |p: P3| [0, 1, 2].map(|j| sc * (0..3).map(|i| p[i] * rows[i][j]).sum::<f64>() + tr[j])))
+    Some(Box::new(move |p: P3| [0, 1, 2].map(|j| sc * pyfmt::sum((0..3).map(|i| p[i] * rows[i][j])) + tr[j])))
 }
 
 /// Write the bodies (from `model`) to a STEP file at `path`, each a

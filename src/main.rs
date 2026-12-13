@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use f3dconv::{container, fusion, neutron, sab};
+use f3dconv::{container, features, fusion, neutron, sab, xref};
 
 #[derive(Parser)]
 #[command(name = "f3dconv", about = "Convert an Autodesk Fusion .f3d to a parametric SolidCraft .sc document")]
@@ -16,6 +16,16 @@ enum Cmd {
     /// Internal: dump one decoded layer as JSON (for parity checks)
     #[command(hide = true)]
     Dump { layer: String, f3d: String },
+}
+
+/// FNV-1a of a text, as a hex string (the same in the Python dump)
+fn fnv(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 fn r6(x: f64) -> f64 {
@@ -74,6 +84,30 @@ fn dump(layer: &str, path: &str) -> Result<Value> {
             let mut v = design_json(&d, src.bulk());
             v["materials"] = json!(fusion::material_names(&src.container));
             v
+        }
+        "xref" => {
+            let bulk = c.design_bulk()?;
+            let ix = features::Index::new(bulk);
+            let placed = xref::find(&ix);
+            let occs = xref::tree(&ix);
+            let at = xref::created_at(&ix, &occs);
+            let dir = std::env::temp_dir().join(format!("f3dconv-parity-{}", std::process::id()));
+            let todo: Vec<(u64, String, Option<String>)> = occs.iter().map(|o| (o.comp, o.name.clone(), o.guid.clone())).collect();
+            let w = xref::write_steps(&c, &todo, dir.to_str().unwrap());
+            let mut steps = serde_json::Map::new();
+            let mut keys: Vec<&u64> = w.keys().collect();
+            keys.sort();
+            for k in keys {
+                let x = &w[k];
+                let text = std::fs::read_to_string(&x.path)?;
+                steps.insert(k.to_string(), json!([text.len(), fnv(&text), x.written, x.skipped]));
+            }
+            if std::env::var("F3D_KEEP").is_err() { let _ = std::fs::remove_dir_all(&dir); } else { eprintln!("kept {}", dir.display()); }
+            json!({
+                "placed": placed.iter().map(|p| json!([p.comp, p.name, p.ancestors, p.matrix.iter().map(|x| r6(*x)).collect::<Vec<_>>(), p.guid])).collect::<Vec<_>>(),
+                "tree": occs.iter().map(|o| json!([o.occ, o.comp, o.name, o.parent, o.local.map(|m| m.iter().map(|x| r6(*x)).collect::<Vec<_>>()), o.shown, o.guid, at.get(&o.occ)])).collect::<Vec<_>>(),
+                "steps": steps,
+            })
         }
         _ => anyhow::bail!("unknown layer {layer}"),
     })

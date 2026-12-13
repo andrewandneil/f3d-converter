@@ -268,7 +268,7 @@ impl Curve {
         Curve { kind: kind.into(), ratio: 1.0, ..Default::default() }
     }
     pub fn radius(&self) -> Option<f64> {
-        self.major.map(|m| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt())
+        self.major.map(|m| crate::pyfmt::sum([m[0] * m[0], m[1] * m[1], m[2] * m[2]]).sqrt())
     }
 }
 
@@ -303,7 +303,7 @@ impl Surface {
         Surface { kind: kind.into(), ratio: 1.0, cos_half: 1.0, ..Default::default() }
     }
     pub fn radius(&self) -> Option<f64> {
-        self.major.map(|m| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt())
+        self.major.map(|m| crate::pyfmt::sum([m[0] * m[0], m[1] * m[1], m[2] * m[2]]).sqrt())
     }
     pub fn is_cylinder(&self) -> bool {
         self.kind == "cone" && self.sin_half.abs() < 1e-12

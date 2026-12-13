@@ -372,7 +372,7 @@ pub fn intersect(a: &Curve, b: &Curve) -> Vec<P2> {
 
 pub fn poly_area(poly: &[P2]) -> f64 {
     let n = poly.len();
-    0.5 * (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>()
+    0.5 * crate::pyfmt::sum((0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1))
 }
 
 /// [(polygon, outer)] for a profile, or None if any loop fails.

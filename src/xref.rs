@@ -93,7 +93,7 @@ fn matrix(ix: &Index, i: u64) -> Option<Mat> {
                 && m[13] == 0.0
                 && m[14] == 0.0
                 && m.iter().all(|x| x.abs() < 1e5)
-                && (0..3).all(|r| ((0..3).map(|c| m[4 * r + c] * m[4 * r + c]).sum::<f64>() - 1.0).abs() < 1e-6)
+                && (0..3).all(|r| (crate::pyfmt::sum((0..3).map(|c| m[4 * r + c] * m[4 * r + c])) - 1.0).abs() < 1e-6)
             {
                 return Some(m);
             }
@@ -286,7 +286,7 @@ pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     let mut out = [0.0; 16];
     for r in 0..4 {
         for c in 0..4 {
-            out[4 * r + c] = (0..4).map(|k| a[4 * r + k] * b[4 * k + c]).sum();
+            out[4 * r + c] = crate::pyfmt::sum((0..4).map(|k| a[4 * r + k] * b[4 * k + c]));
         }
     }
     out
@@ -296,6 +296,6 @@ pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
 pub fn mat_inv(m: &Mat) -> Mat {
     let rt = |r: usize, c: usize| m[4 * c + r];
     let t = [m[3], m[7], m[11]];
-    let ti: Vec<f64> = (0..3).map(|r| -(0..3).map(|k| rt(r, k) * t[k]).sum::<f64>()).collect();
+    let ti: Vec<f64> = (0..3).map(|r| -crate::pyfmt::sum((0..3).map(|k| rt(r, k) * t[k]))).collect();
     [rt(0, 0), rt(0, 1), rt(0, 2), ti[0], rt(1, 0), rt(1, 1), rt(1, 2), ti[1], rt(2, 0), rt(2, 1), rt(2, 2), ti[2], 0.0, 0.0, 0.0, 1.0]
 }
