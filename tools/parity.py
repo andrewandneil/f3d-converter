@@ -8,7 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from f3dconv import container, neutron, sab  # noqa: E402
+from f3dconv import container, fusion, neutron, sab  # noqa: E402
 
 
 def r6(x):
@@ -55,7 +55,65 @@ def dump(layer, path):
                                   None if sp is None else r6(sp)])
             out[name] = {"records": len(m.records), "bodies": len(bodies), "faces": faces}
         return out
+    if layer == "fusion":
+        D = fusion.load(path)
+        v = design_json(D, c.design.bulk)
+        v["materials"] = fusion.material_names(path)
+        return v
     raise SystemExit(f"unknown layer {layer}")
+
+
+def p3(p):
+    return [r6(x) for x in p]
+
+
+def p2(p):
+    return [r6(p[0]), r6(p[1])]
+
+
+def design_json(D, bulk):
+    feats = []
+    for f in D.features:
+        s = f.spec
+        feats.append({
+            "name": f.name, "kind": f.kind, "eid": f.eid, "state": f.state, "offset": f.offset, "end": f.end,
+            "params": f.params, "guids": f.guids, "creates": f.creates, "sketch": f.sketch, "face_ref": f.face_ref,
+            "param_names": f.param_names, "rec": f.rec, "suppressed": f.suppressed, "tpos": f.tpos,
+            "rolled_back": f.rolled_back,
+            "frame": [p3(x) for x in f.frame] if f.frame else None,
+            "angle_axis": list(f.angle_axis) if f.angle_axis else None,
+            "face_input": getattr(f, "face_input", None),
+            "spec": None if s is None else [s.operation, s.symmetric, s.extent, s.start, p3(s.direction), s.from_ref,
+                                            len(s.profiles), sum(len(p.regions) for p in s.profiles), s.sketch, s.targets],
+        })
+    sketches = []
+    for sk in D.sketches.values():
+        sketches.append({
+            "id": sk.id,
+            "xform": [[r6(x) for x in r] for r in sk.xform],
+            "points": [[p.id, p2(p.xy), p.origin, p.projected] for p in sk.points.values()],
+            "curves": [[c.id, c.kind, c.construction, c.projected, c.start, c.end, c.center, r6(c.radius), p2(c.c),
+                        p2(c.xdir), r6(c.a0), r6(c.sweep), r6(c.nz), p2(c.p0), p2(c.p1), getattr(c, "pid", None),
+                        getattr(c, "degree", 0), len(getattr(c, "knots", []) or []), len(getattr(c, "poles", []) or []),
+                        r6(getattr(c, "minor", 0.0))] for c in sk.curves.values()],
+            "constraints": [[c.id, c.kind, c.refs] for c in sk.constraints],
+            "dimensions": [[m.id, m.kind, m.refs, m.text, m.param, m.orient, p2(m.text_at) if m.text_at else None,
+                            m.driven, m.param_rec] for m in sk.dimensions],
+            "texts": [[t.id, t.text, t.font, r6(t.height), p2(t.origin), p2(t.xdir), p2(t.ydir), t.frame, t.centre]
+                      for t in sk.texts],
+            "members": len(sk.members), "unknown": getattr(sk, "unknown", []),
+        })
+    c = D.cache
+    cache = None if c is None else {
+        "tools": [[t.tool.index, t.profile.index if t.profile else None, t.regions.index if t.regions else None]
+                  for t in c.tools],
+        "snapshots": [b.index for b in c.snapshots], "ref_faces": [b.index for b in c.ref_faces],
+        "finals": [b.index for b in c.finals], "seq": [[k, b.index] for k, b in c.seq]}
+    return {"features": feats, "sketch_ids": D.sketch_ids, "bodies": D.bodies, "params": [list(p) for p in D.params],
+            "sketches": sketches, "param_names": [[k, v] for k, v in D.param_names.items()],
+            "component": D.component, "marker": D.marker, "cache": cache,
+            "material": fusion.design_material(bulk, D.features),
+            "others": [design_json(o, bulk) for o in (D.others or [])]}
 
 
 if __name__ == "__main__":

@@ -2,5 +2,13 @@
 //! parametric SolidCraft `.sc` documents.
 
 pub mod container;
+pub mod features;
+pub mod fusion;
+pub mod geom;
 pub mod neutron;
+pub mod profiles;
+pub mod pyfmt;
 pub mod sab;
+pub mod sketchdb;
+pub mod stepout;
+pub mod xref;
