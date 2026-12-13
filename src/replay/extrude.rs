@@ -268,7 +268,7 @@ impl Replay {
     pub fn profile_seeds(&mut self, sketch: &str, faces: &Faces2, loose: bool, as_index: bool) -> Option<Vec<Value>> {
         let ins = self.cmd("sketch.inspect", json!({"sketch": sketch})).ok()?;
         let curves: IndexMap<String, Value> = ins.get("curves").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| Some((c.get("id")?.as_str()?.to_string(), c.clone()))).collect();
-        let want = pyfmt::sum(faces.iter().map(|fc| polys_area(fc)));
+        let want = pyfmt::sum(faces.iter().map(|fc| face_area(fc)));
         let inside = |p: Q2| faces.iter().any(|fc| pip(p, fc));
         // (profile, polygons or None)
         let mut shapes: Vec<(Value, Option<Vec<Poly>>)> = Vec::new();
@@ -295,7 +295,9 @@ impl Replay {
         let valid: Vec<usize> = (0..shapes.len())
             .filter(|&i| {
                 let (pr, polys) = &shapes[i];
-                polys.as_ref().map(|ps| (polys_area(ps) - area_of(pr)).abs() <= (5e-3 * area_of(pr)).max_py(1e-4)).unwrap_or(false)
+                // a region's holes never overlap (neighbouring holes share
+                // edges, which an even-odd count misreads): outer less holes
+                polys.as_ref().map(|ps| (region_area(ps) - area_of(pr)).abs() <= (5e-3 * area_of(pr)).max_py(1e-4)).unwrap_or(false)
             })
             .collect();
         let mut cands: Vec<(Value, f64)> = Vec::new();
@@ -523,7 +525,16 @@ impl Replay {
                     }
                 }
             }
-            let op = if cls_in.is_empty() { "join" } else { "cut" };
+            // the decoded operation, where there is one: a join over material
+            // already there is not a cut
+            let op = match f.spec.as_ref().map(|s| s.operation.as_str()) {
+                Some(o @ ("join" | "cut" | "intersect")) => o,
+                _ if cls_in.is_empty() => "join",
+                _ => "cut",
+            };
+            if op != "cut" {
+                cls_in.clear();
+            }
             kw.insert("operation".into(), json!(op));
             if parts.is_empty() {
                 parts = if !cls_in.is_empty() { cls_in } else { self.touching(&t.tool) };
@@ -658,7 +669,21 @@ impl Replay {
             kw.insert("distance".into(), json!(mag(expr.as_deref().unwrap())));
         } else if sp.extent == "through_all" {
             kw.insert("direction".into(), json!(dirn));
-            kw.insert("through_all".into(), json!(true));
+            match self.through_all_stops(f, sid, &tools, sv) {
+                Some(len) => {
+                    // Fusion's cut stopped inside material SolidCraft's
+                    // "through all" would go on through: its cached tool's
+                    // length, kept as a distance
+                    kw.insert("distance".into(), json!(format!("{} mm", fmt_g(len, 6))));
+                    self.warn(format!(
+                        "{name}: Fusion's through-all cut stops {:.3} mm in, with material beyond it; cut to that depth as a distance",
+                        len
+                    ));
+                }
+                None => {
+                    kw.insert("through_all".into(), json!(true));
+                }
+            }
         } else {
             kw.insert("direction".into(), json!(dirn));
             // to an object: the face Fusion's cached tool ends on
@@ -862,7 +887,7 @@ impl Replay {
     fn profile_area(&self, f: &Feature, fr: &Frame) -> Option<f64> {
         let t = self.tool_of.get(&f.eid.unwrap_or(0))?;
         let p = t.profile.as_ref()?;
-        Some(pyfmt::sum(p.faces.iter().map(|fc| polys_area(&face_loops_2d(fc, &|q| fr.to2(q), 128)))))
+        Some(pyfmt::sum(p.faces.iter().map(|fc| face_area(&face_loops_2d(fc, &|q| fr.to2(q), 128)))))
     }
 
     fn profiles_by_set(&self, sid: u64) -> Option<Vec<(BTreeSet<String>, Value)>> {
@@ -1060,6 +1085,34 @@ impl Replay {
         Some((pt, bh - h0))
     }
 
+    /// The length of Fusion's cached through-all cut when it stops short of
+    /// material: it starts on the sketch plane and the body goes on past its
+    /// far face (Fusion's cut ended there; SolidCraft's would not).
+    fn through_all_stops(&self, f: &Feature, sid: u64, tools: &[Rc<Body>], sv: i32) -> Option<f64> {
+        if tools.is_empty() {
+            return None;
+        }
+        let fr = *self.sketch_frame.get(&sid)?;
+        let n = mul(fr.n, sv as f64);
+        let d0 = dot(n, fr.o);
+        let hs: Vec<f64> = tools.iter().flat_map(|t| body_points(t)).map(|p| dot(n, p) - d0).collect();
+        let (lo, hi) = (pymin(&hs), pymax(&hs));
+        if lo.abs() > 1e-4 || hi <= TOL {
+            return None;
+        }
+        let (far, _) = self.tool_far(f, sid, tools, sv)?;
+        let probe: Vec<f64> = (0..3).map(|k| far[k] + n[k] * 0.05).collect();
+        let mut solid_beyond = false;
+        for b in self.touching(&tools[0]) {
+            let Ok(r) = self.cmd("inspect.classify_points", json!({"body": b, "points": [probe]})) else { continue };
+            if r.pointer("/results/0/class").and_then(|c| c.as_str()) == Some("inside") {
+                solid_beyond = true;
+                break;
+            }
+        }
+        solid_beyond.then_some(hi)
+    }
+
     /// +1 / -1: the side of the start plane Fusion's cached tool lies on,
     /// along SolidCraft's sketch normal; None if it straddles the plane or
     /// there is no tool.
@@ -1103,9 +1156,25 @@ impl Replay {
                 return self.extrude_ref_face(f, e);
             }
         }
-        let Some(expr) = expr.filter(|_| !tools.is_empty()) else { return Ok(false) };
+        if tools.is_empty() {
+            return Ok(false);
+        }
         let sp = f.spec.as_ref().unwrap();
         let v = unit(sp.direction);
+        // to an object: as far as Fusion's cached tool goes
+        let own_expr;
+        let expr = match expr {
+            Some(e) => e,
+            None => {
+                let span = self.tool_span(tools, v).unwrap_or(0.0);
+                if span <= TOL {
+                    return Ok(false);
+                }
+                own_expr = format!("{} mm", fmt_g(span, 6));
+                self.warn(format!("{}: extruded to an object from model faces; Fusion's cached length ({}) kept as a distance", f.name(), own_expr));
+                own_expr.as_str()
+            }
+        };
         let mut picks: Vec<P3> = Vec::new();
         let mut fallback: Vec<(Cap, f64)> = Vec::new();
         for t in tools {
@@ -1265,6 +1334,12 @@ impl Replay {
         }
         out
     }
+}
+
+/// The area of a region drawn as its outer loop then its holes.
+fn region_area(ps: &[Poly]) -> f64 {
+    let Some(outer) = ps.first() else { return 0.0 };
+    signed_area(outer).abs() - pyfmt::sum(ps[1..].iter().map(|h| signed_area(h).abs()))
 }
 
 /// A cap of a cached tool: its face, frame, a point inside it, its height.

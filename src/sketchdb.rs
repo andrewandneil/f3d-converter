@@ -282,12 +282,24 @@ const CANONICAL_CLASSES: [(&str, &str); 17] = [
 
 type CodeMap = std::collections::HashMap<String, String>;
 
-static CLASS_MAPS: Lazy<std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<CodeMap>>>> =
+static CLASS_MAPS: Lazy<std::sync::Mutex<std::collections::HashMap<(usize, u64), std::sync::Arc<CodeMap>>>> =
     Lazy::new(Default::default);
+
+/// A stream's key in the registry, whichever copy of it is read: its length
+/// and a hash of its first and last 64 KiB.
+fn stream_key(bulk: &[u8]) -> (usize, u64) {
+    let n = bulk.len();
+    let k = n.min(1 << 16);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bulk[..k].iter().chain(bulk[n - k..].iter()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    (n, h)
+}
 
 /// Read a segment's record class codes as the canonical ones: a known class
 /// takes its canonical code, any other code is set apart (`~` + code) so it
-/// cannot pass for one. `bulk` must stay where it is while it is read.
+/// cannot pass for one.
 pub fn register_classes(bulk: &[u8], meta: &[u8]) {
     let canon: std::collections::HashMap<&str, &str> = CANONICAL_CLASSES.iter().copied().collect();
     let map: CodeMap = crate::neutron::class_guids(meta)
@@ -300,11 +312,11 @@ pub fn register_classes(bulk: &[u8], meta: &[u8]) {
     if map.is_empty() {
         return;
     }
-    CLASS_MAPS.lock().unwrap().insert((bulk.as_ptr() as usize, bulk.len()), std::sync::Arc::new(map));
+    CLASS_MAPS.lock().unwrap().insert(stream_key(bulk), std::sync::Arc::new(map));
 }
 
 fn class_map(bulk: &[u8]) -> Option<std::sync::Arc<CodeMap>> {
-    CLASS_MAPS.lock().unwrap().get(&(bulk.as_ptr() as usize, bulk.len())).cloned()
+    CLASS_MAPS.lock().unwrap().get(&stream_key(bulk)).cloned()
 }
 
 /// Every record of the stream by entity id: (class code, start, end).

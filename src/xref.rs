@@ -134,10 +134,15 @@ fn root_components(ix: &Index, comps: &HashSet<u64>) -> HashSet<u64> {
 pub fn find(ix: &Index) -> Vec<Placed> {
     let cls = ix.classes();
     let comps: HashSet<u64> = cls.iter().filter(|(_, c)| c.contains("397")).map(|(i, _)| *i).collect();
+    let root = root_components(ix, &comps);
     let mut occ_comp: HashMap<u64, u64> = HashMap::new();
     for (i, c) in cls {
         if c.contains("309") {
-            let cc: Vec<u64> = allrefs(ix, *i).into_iter().filter(|x| comps.contains(x)).collect();
+            let mut cc: Vec<u64> = allrefs(ix, *i).into_iter().filter(|x| comps.contains(x)).collect();
+            if cc.len() > 1 && nested(ix, *i, &comps, &root) {
+                // some occurrences inside another also name the root component
+                cc.retain(|x| !root.contains(x));
+            }
             if cc.len() == 1 {
                 occ_comp.insert(*i, cc[0]);
             }
@@ -164,7 +169,6 @@ pub fn find(ix: &Index) -> Vec<Placed> {
         }
     }
     // the root component owns the timeline; it is not a placed part
-    let root = root_components(ix, &comps);
     let mut out = Vec::new();
     for (comp, (occs, m)) in &paths {
         if root.contains(comp) {
@@ -187,11 +191,46 @@ pub fn find(ix: &Index) -> Vec<Placed> {
     out
 }
 
+/// Every occurrence's (component name, transform in the component it sits
+/// in, None for identity), in record order: where the components that keep
+/// a timeline of their own are placed (`tree` leaves those out).
+pub fn timeline_placements(ix: &Index) -> Vec<(String, Option<Mat>)> {
+    let cls = ix.classes();
+    let comps: HashSet<u64> = cls.iter().filter(|(_, c)| c.contains("397")).map(|(i, _)| *i).collect();
+    let mut ids: Vec<u64> = cls.iter().filter(|(_, c)| c.contains("309")).map(|(i, _)| *i).collect();
+    ids.sort();
+    let mut pids: Vec<u64> = cls.iter().filter(|(_, c)| c.contains("403")).map(|(i, _)| *i).collect();
+    pids.sort();
+    let paths: Vec<(u64, Vec<u64>)> = pids.into_iter().map(|p| (p, allrefs(ix, p))).collect();
+    let mut out = Vec::new();
+    for i in ids {
+        let rr = ix.refs(i, 0);
+        let par: Vec<u64> = rr.iter().copied().filter(|x| *x >= 1 && has(ix, *x, "435") && comps.contains(&(x - 1))).map(|x| x - 1).collect();
+        // the component placed: the one it names besides the one it sits in
+        let cc: Vec<u64> = rr.iter().copied().filter(|x| comps.contains(x) && !par.contains(x)).collect();
+        if cc.len() != 1 || par.len() != 1 {
+            continue;
+        }
+        let Some(name) = fx::component_name(ix, cc[0]) else { continue };
+        // where Fusion draws it: the placed path (class 403) naming the
+        // occurrence and its component carries the transform that counts
+        let path = paths.iter().find(|(_, rr)| rr.contains(&i) && rr.contains(&cc[0])).and_then(|(p, _)| matrix(ix, *p));
+        out.push((name, path.or_else(|| matrix(ix, i))));
+    }
+    out
+}
+
 /// Every occurrence (class 309): the component it places, the component it
 /// sits in (its reference to that component's class-435 record, the
 /// component's id + 1), its own transform there, and whether a placed path
 /// (class 403) names it: Fusion keeps those for what it draws, and leaves out
 /// of an export what it does not (hidden).
+/// An occurrence that sits in a component other than the root.
+fn nested(ix: &Index, occ: u64, comps: &HashSet<u64>, root: &HashSet<u64>) -> bool {
+    let par: Vec<u64> = ix.refs(occ, 0).into_iter().filter(|x| *x >= 1 && has(ix, *x, "435") && comps.contains(&(x - 1))).map(|x| x - 1).collect();
+    par.len() == 1 && !root.contains(&par[0])
+}
+
 pub fn tree(ix: &Index) -> Vec<Occ> {
     let cls = ix.classes();
     let comps: HashSet<u64> = cls.iter().filter(|(_, c)| c.contains("397")).map(|(i, _)| *i).collect();
@@ -210,7 +249,12 @@ pub fn tree(ix: &Index) -> Vec<Occ> {
             continue;
         }
         let rr = ix.refs(i, 0);
-        let cc: Vec<u64> = rr.iter().copied().filter(|x| comps.contains(x)).collect();
+        let mut cc: Vec<u64> = rr.iter().copied().filter(|x| comps.contains(x)).collect();
+        if cc.len() > 1 && nested(ix, i, &comps, &root) {
+            // some occurrences inside another also name the root component:
+            // the one placed is the other
+            cc.retain(|x| !root.contains(x));
+        }
         let par: Vec<u64> = rr.iter().copied().filter(|x| *x >= 1 && has(ix, *x, "435") && comps.contains(&(x - 1))).map(|x| x - 1).collect();
         if cc.len() != 1 || root.contains(&cc[0]) || par.len() != 1 {
             continue;

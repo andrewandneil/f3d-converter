@@ -118,6 +118,7 @@ fn dump(layer: &str, path: &str) -> Result<Value> {
             if std::env::var("F3D_KEEP").is_err() { let _ = std::fs::remove_dir_all(&dir); } else { eprintln!("kept {}", dir.display()); }
             json!({
                 "placed": placed.iter().map(|p| json!([p.comp, p.name, p.ancestors, p.matrix.iter().map(|x| r6(*x)).collect::<Vec<_>>(), p.guid])).collect::<Vec<_>>(),
+                "timeline_placements": xref::timeline_placements(&ix).iter().map(|(n, m)| json!([n, m.map(|m| m.iter().map(|x| r6(*x)).collect::<Vec<_>>())])).collect::<Vec<_>>(),
                 "tree": occs.iter().map(|o| json!([o.occ, o.comp, o.name, o.parent, o.local.map(|m| m.iter().map(|x| r6(*x)).collect::<Vec<_>>()), o.shown, o.guid, at.get(&o.occ)])).collect::<Vec<_>>(),
                 "steps": steps,
             })

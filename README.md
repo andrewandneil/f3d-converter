@@ -94,10 +94,21 @@ A fourth, saved by a later Fusion release, is listed last:
     releases, and the converter now maps them through the class GUIDs (see
     `docs/FORMAT.md` §3a). Its tool bodies, one per letter for text, pair
     with the right extrudes.
-  - **Not 1:1 yet.** The second component and the inserted parts are not
-    placed. The main body is not Fusion's: two bodies where the STEP has
-    one, and features that still fail (fillets that find no edge, extrudes
-    from model faces).
+  - 88 of the STEP's 90 bodies match it in shape (volume, box, faces):
+    every inserted part, and all but the two designed bodies. The second component sits where Fusion
+    places it: its own timeline is built in its own frame and the
+    component moved once every timeline is built (so the root's features,
+    built on the root's own sketches, do not move with it), and the
+    timeline recomputes with no failing feature.
+  - The main body is within 0.4% of Fusion's (168333 mm³ against 167690
+    mm³) and the second component's within 0.2% (30505 against 30541
+    mm³). Fusion's "through all" cuts that stop inside material, as its
+    cached tools show, are cut to that depth; an extrude of model faces
+    "to an object" takes the cached tool's length.
+  - **Not 1:1 yet.** The engraved text is drawn in Liberation Sans where
+    Fusion used Arial, which is not installed: 748 faces where the STEP has
+    1490. Some fillets find no edge. A PCB variant Fusion hides is placed
+    shown (where Fusion keeps that flag is not decoded yet).
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.
@@ -108,7 +119,7 @@ rebuilds the model.
 | parameters: names, values, expressions | complete |
 | timeline: feature kinds, names, order, inputs, body names | complete |
 | ASM SAB B-rep reader (`.smb` feature cache, `.smbh` final bodies) | planes, cylinders, cones, tori, lines, arcs, B-splines (rational too) |
-| B-rep → STEP writer (for parts imported as bodies) | complete; edges on part of a spline are trimmed to their range |
+| B-rep → STEP writer (for parts imported as bodies) | complete; edges on part of a spline are trimmed to their range, across a closed spline's start too |
 | components: occurrence tree, transforms, drawn vs hidden, pasted copies | decoded and replayed |
 | inserted designs (XRefs) | placed from their final bodies, at their timeline position |
 | sketch entities, plane, construction and projected flags | complete |

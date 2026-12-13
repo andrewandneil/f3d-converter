@@ -370,6 +370,15 @@ pub fn signed_area(poly: &[Q2]) -> f64 {
     0.5 * pyfmt::sum((0..n).map(|i| poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1]))
 }
 
+/// The area of one face's (or region's) loops: its outer loop, the largest,
+/// less its holes, which never overlap but may touch (islands are faces of
+/// their own), where an even-odd count misreads holes sharing an edge.
+pub fn face_area(polys: &[Poly]) -> f64 {
+    let a: Vec<f64> = polys.iter().filter(|p| p.len() >= 3).map(|p| signed_area(p).abs()).collect();
+    let Some(outer) = a.iter().copied().reduce(f64::max) else { return 0.0 };
+    2.0 * outer - pyfmt::sum(a.iter().copied())
+}
+
 /// Even-odd area of a polygon set (outer loops minus their holes).
 pub fn polys_area(polys: &[Poly]) -> f64 {
     let mut total = 0.0;

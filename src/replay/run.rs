@@ -26,6 +26,10 @@ pub struct RunState {
     pub ins_pending: Vec<(f64, Placed)>,
     pub ins_world: IndexMap<String, Mat>,
     pub ins_steps: std::collections::HashMap<u64, Written>,
+    /// (component, occurrence, 3x4 matrix in mm): components with timelines
+    /// of their own, moved where Fusion places them once every timeline is
+    /// built (their features and the cached geometry are in their own frame)
+    pub placements: Vec<(String, Value, Vec<f64>)>,
 }
 
 /// SolidCraft's feature input -> the role tags Fusion gives that input's dN.
@@ -123,8 +127,9 @@ impl Replay {
         if let Some(c) = &comp {
             // the timeline builds in a component of the root, as in Fusion
             match self.cmd("component.create", json!({"name": c, "activate": true, "parent": 0})) {
-                Ok(_) => {
+                Ok(r) => {
                     self.rep.insert("component".into(), json!(c));
+                    self.place_component(c, &r);
                 }
                 Err(e) => self.warn(format!("component {}: {}", c, e)),
             }
@@ -208,6 +213,7 @@ impl Replay {
                 self.warn(format!("parts placed before the component: {}", cut(&e, 160)));
             }
         }
+        self.apply_placements();
         let mut reps = vec![Who::Me];
         reps.extend(subs.values().map(|i| Who::Other(*i)));
         self.materials(&reps);
@@ -522,13 +528,31 @@ impl Replay {
 
     /// Make the component rp builds in the active one (made, under the root,
     /// the first time: Fusion's Create Component).
+    /// A component with a timeline of its own, just made: to be moved where
+    /// Fusion places it.
+    fn place_component(&mut self, c: &str, made: &Value) {
+        let at = self.refs_index().ok().and_then(|(ix, _)| xref::timeline_placements(&ix).into_iter().find(|(n, _)| n == c).and_then(|(_, m)| m));
+        let (Some(m), Some(occ)) = (at.filter(|m| *m != xref::IDENTITY), made.get("occurrence").cloned()) else { return };
+        let flat: Vec<f64> = (0..3).flat_map(|r| vec![m[4 * r], m[4 * r + 1], m[4 * r + 2], m[4 * r + 3] * 10.0]).collect();
+        self.run_state.placements.push((c.to_string(), occ, flat));
+    }
+
+    fn apply_placements(&mut self) {
+        for (c, occ, flat) in std::mem::take(&mut self.run_state.placements) {
+            if let Err(e) = self.cmd("occurrence.move", json!({"occurrence": occ, "matrix": flat})) {
+                self.warn(format!("component {}: not placed where Fusion places it ({})", c, cut(&e.0, 120)));
+            }
+        }
+    }
+
     fn enter(&mut self, who: Who, subs: &mut IndexMap<String, usize>) -> Option<String> {
         let name = self.design_of(who).component.clone();
         let key = name.clone().unwrap_or_default();
         let res: ScResult = match who {
             Who::Other(i) if !subs.contains_key(&key) => {
                 let r = self.cmd("component.create", json!({"name": name, "parent": 0, "activate": true}));
-                if r.is_ok() {
+                if let Ok(made) = &r {
+                    self.place_component(&key, made);
                     subs.insert(key.clone(), i);
                     self.with_other(i, |rp| {
                         rp.bind_cache();
@@ -538,7 +562,8 @@ impl Replay {
                 }
                 r
             }
-            _ => self.cmd("component.activate", json!({"component": name})),
+            // None: the root's own timeline
+            _ => self.cmd("component.activate", json!({"component": name.clone().map(Value::from).unwrap_or(json!(0))})),
         };
         if let Err(e) = res {
             let n = name.clone().map(|s| s).unwrap_or_else(|| "None".into());
@@ -611,7 +636,12 @@ impl Replay {
                 tops.push(c.clone());
             }
         }
-        let placed: Vec<Placed> = placed.into_iter().filter(|p| !p.ancestors.is_empty() && (tops.is_empty() || tops.contains(&p.ancestors[0]))).collect();
+        // the root's own timeline: parts placed in the root ("" names it)
+        let root = self.dz.component.as_ref().map(|c| c.is_empty()).unwrap_or(true);
+        let placed: Vec<Placed> = placed
+            .into_iter()
+            .filter(|p| if p.ancestors.is_empty() { root } else { root || tops.is_empty() || tops.contains(&p.ancestors[0]) })
+            .collect();
         if placed.is_empty() {
             return;
         }
@@ -655,6 +685,9 @@ impl Replay {
         out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         self.run_state.ins_pending = out.into_iter().map(|(k, _, p)| (k, p)).collect();
         self.run_state.ins_world = tops.iter().map(|t| (t.clone(), xref::IDENTITY)).collect();
+        if root {
+            self.run_state.ins_world.insert(String::new(), xref::IDENTITY);
+        }
     }
 
     /// Place the inserted designs Fusion's timeline places before tpos (None:
@@ -682,14 +715,20 @@ impl Replay {
                 if let Some(st) = self.run_state.ins_steps.get(&p.comp) {
                     let (path, skipped) = (st.path.clone(), st.skipped.clone());
                     // a STEP file goes into the active component
-                    self.cmd("component.activate", json!({"component": parent}))?;
-                    self.cmd("file.insert_step", json!({"path": path, "name": p.name, "matrix": mat34(&m), "tolerance": 1e-6}))?;
+                    self.cmd("component.activate", json!({"component": if parent.is_empty() { "root" } else { parent.as_str() }}))?;
+                    let got = self.cmd("file.insert_step", json!({"path": path, "name": p.name, "matrix": mat34(&m), "tolerance": 1e-6}))?;
                     self.run_state.ins_world.insert(p.name.clone(), p.matrix);
+                    // a placed part is not this timeline's to work on: its
+                    // features never take its bodies in
+                    let cn = got.get("component_name").and_then(|c| c.as_str()).unwrap_or(&p.name).to_string();
+                    if !self.exclude_components.contains(&cn) {
+                        self.exclude_components.push(cn);
+                    }
                     for (nm, why) in skipped {
                         self.warn(format!("{}: {} not converted ({})", p.name, nm, why));
                     }
                 } else {
-                    self.cmd("component.create", json!({"name": p.name, "parent": parent, "activate": false}))?;
+                    self.cmd("component.create", json!({"name": p.name, "parent": if parent.is_empty() { "root" } else { parent.as_str() }, "activate": false}))?;
                     self.run_state.ins_world.insert(p.name.clone(), pw);
                 }
                 self.push("inserted", json!(p.name));

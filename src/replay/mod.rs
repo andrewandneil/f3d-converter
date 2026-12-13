@@ -445,12 +445,32 @@ impl Replay {
     /// replay's that all the picks lie on.
     pub fn scope(&self, edges: &[P3]) -> Map<String, Value> {
         let mut out = Map::new();
-        if self.only_component.is_none() && self.exclude_components.is_empty() {
+        // bodies whose boxes hold every pick: placed parts lying against this
+        // component's bodies can share an edge point with them
+        let boxed: Vec<String> = match self.cmd("inspect.measure", json!({})) {
+            Ok(r) => r
+                .get("bodies")
+                .and_then(|b| b.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|b| {
+                    let (Some(lo), Some(hi)) = (b.pointer("/bbox/min").and_then(p3v), b.pointer("/bbox/max").and_then(p3v)) else { return false };
+                    edges.iter().all(|q| (0..3).all(|k| q[k] >= lo[k] - TOL && q[k] <= hi[k] + TOL))
+                })
+                .filter_map(|b| b.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect(),
+            Err(_) => return out,
+        };
+        if boxed.len() < 2 && self.only_component.is_none() && self.exclude_components.is_empty() {
             return out;
         }
+        let own: HashSet<String> = self.bodies().into_iter().collect();
+        // the one body of this component every pick lies on: the picks snap
+        // to its edges, not a placed part's touching them
+        let boxed: Vec<String> = boxed.into_iter().filter(|b| own.contains(b)).collect();
         let pts: Vec<Value> = edges.iter().map(|q| json!(q)).collect();
         let mut hits = Vec::new();
-        for b in self.bodies() {
+        for b in boxed {
             let Ok(r) = self.cmd("inspect.classify_points", json!({"body": b, "points": pts})) else { continue };
             let Some(res) = r.get("results").and_then(|x| x.as_array()) else { continue };
             if res.iter().all(|x| x.get("class").and_then(|c| c.as_str()) == Some("on")) {
@@ -721,9 +741,18 @@ impl Replay {
     pub fn free_name(&self, name: &str) {
         let Ok(got) = self.cmd("timeline.inspect", json!({"feature": name})) else { return };
         if let Ok(cl) = self.cmd("component.list", json!({})) {
-            // a feature of that name in another component is its own
-            let here = cl.get("active").filter(|v| !v.is_null());
-            let there = got.get("definition").and_then(|d| d.get("component")).filter(|v| !v.is_null());
+            // a feature of that name in another component is its own (the
+            // component lists it among its sketches or features)
+            let here = cl.get("active").filter(|v| !v.is_null()).cloned();
+            let lists = |c: &Value, k: &str| c.get(k).and_then(|x| x.as_array()).map(|a| a.iter().any(|x| x.as_str() == Some(name))).unwrap_or(false);
+            let there = cl
+                .get("components")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .find(|c| lists(c, "sketches") || lists(c, "features"))
+                .and_then(|c| c.get("id").cloned())
+                .or_else(|| got.get("definition").and_then(|d| d.get("component")).filter(|v| !v.is_null()).cloned());
             if let (Some(h), Some(t)) = (here, there) {
                 if h != t {
                     return;

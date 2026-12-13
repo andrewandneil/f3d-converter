@@ -400,8 +400,17 @@ history) in standard ACIS order.
     start-from face and the distance.
   * The profile picks the regions.
   * The participant GUIDs name the target bodies.
-  * The operation is new body when the feature creates one, otherwise cut or
-    join by a point-in-body probe.
+  * The operation is new body when the feature creates one, otherwise the
+    decoded one (a point-in-body probe where none is decoded).
+  * A "through all" cut's cached tool shows where Fusion stopped: in one
+    sample three such cuts stop 2.54 mm in, through a wall, though the body
+    goes on behind it (why is not decoded; the converter cuts to that
+    depth).
+* **Occurrences:** an occurrence record (309) names the component it places
+  and the one it sits in (that component's id + 1, a class-435 record). Its
+  own transform can be the identity while the placed-path record (403) that
+  names both the occurrence and its component holds the transform Fusion
+  draws it at (seen for a component with a timeline of its own, moved 3 mm).
 * **Chamfer and fillet:** a candidate edge is kept when its bevel plane (or
   cone, for circular edges) or fillet cylinder is a face of the **final** body
   and the probe points fall inside that face's outline.

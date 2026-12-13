@@ -42,3 +42,32 @@ fn bspline_piece_matches_the_curve() {
         }
     }
 }
+
+/// An edge's range across a closed spline's start (ACIS keeps it so: from
+/// below the start to past it) becomes one spline through the start.
+#[test]
+fn edge_across_a_closed_splines_start() {
+    use f3dconv::sab::Edge;
+    use f3dconv::stepout::edge_piece;
+    use std::rc::Rc;
+    // a closed cubic: first and last poles the same
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let poles = vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.5], [-1.0, 0.0, 1.0], [-1.0, -1.0, 0.5], [1.0, -1.0, 0.0], [1.0, 0.0, 0.0]];
+    for weights in [None, Some(vec![1.0, 0.7, 1.3, 1.0, 1.3, 0.7, 1.0])] {
+        let c = Rc::new(Curve { kind: "spline".into(), degree: 3, knots: knots.clone(), poles: poles.clone(), weights: weights.clone(), ..Default::default() });
+        let at = |t: f64| deboor(&knots, &poles, 3, t.rem_euclid(1.0), weights.as_deref());
+        let (a, b) = (-0.3, 0.2);
+        let e = Edge { index: 0, start: at(a), end: at(b), curve: Some(c.clone()), params: (a, b), sense_reversed: false };
+        let q = edge_piece(&e).unwrap();
+        assert_ne!(q.poles.len(), poles.len(), "the whole curve was kept");
+        let (q0, q1) = (q.knots[0], *q.knots.last().unwrap());
+        assert_eq!(q.knots.len(), q.poles.len() + 4);
+        for i in 0..=20 {
+            let s = i as f64 / 20.0;
+            let x = at(a + (b - a) * s);
+            let y = deboor(&q.knots, &q.poles, 3, q0 + (q1 - q0) * s, q.weights.as_deref());
+            let miss = (0..3).map(|k| (x[k] - y[k]).abs()).fold(0.0, f64::max);
+            assert!(miss < 1e-9, "at {s}: {miss}");
+        }
+    }
+}

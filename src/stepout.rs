@@ -397,7 +397,68 @@ pub fn edge_piece(e: &Edge) -> Option<Rc<Curve>> {
             return Some(Rc::new(qc));
         }
     }
+    if closed {
+        // a range across the closed curve's start: the piece up to its end
+        // and the piece on from its start, made one spline
+        for (a, b) in cands {
+            let (mut a, mut b) = if a > b { (b, a) } else { (a, b) };
+            if b - a >= per - eps {
+                continue;
+            }
+            while a < k0 - eps {
+                a += per;
+                b += per;
+            }
+            while a >= kn - eps {
+                a -= per;
+                b -= per;
+            }
+            if b <= kn + eps {
+                continue;
+            }
+            let (Some(p1), Some(p2)) = (bspline_piece(c, a, kn), bspline_piece(c, k0, b - per)) else { continue };
+            let Some(qc) = bspline_join(&p1, &p2) else { continue };
+            let ends = [qc.poles[0], *qc.poles.last().unwrap()];
+            if [e.start, e.end].iter().all(|v| ends.iter().any(|x| dist(*v, *x) < tol)) && dist(ends[0], ends[1]) > tol {
+                return Some(Rc::new(qc));
+            }
+        }
+    }
     Some(c.clone())
+}
+
+/// Two clamped splines of one degree, the second starting where the first
+/// ends, as one (its knots run on from the first's; C0 at the join).
+pub fn bspline_join(c1: &Curve, c2: &Curve) -> Option<Curve> {
+    let p = c1.degree;
+    if c2.degree != p || c1.weights.is_some() != c2.weights.is_some() || c1.poles.is_empty() || c2.poles.is_empty() {
+        return None;
+    }
+    let e1 = *c1.knots.last()?;
+    let shift = e1 - c2.knots[0];
+    let mut knots: Vec<f64> = c1.knots[..c1.knots.len() - 1].to_vec();
+    knots.extend(c2.knots[p + 1..].iter().map(|k| k + shift));
+    let mut poles = c1.poles.clone();
+    poles.extend(c2.poles[1..].iter().copied());
+    let weights = match (&c1.weights, &c2.weights) {
+        (Some(w1), Some(w2)) => {
+            // a rational curve is the same with all its weights scaled: the
+            // second's are scaled to meet the first's at the join
+            let k = w1.last()? / w2[0];
+            let mut w = w1.clone();
+            w.extend(w2[1..].iter().map(|x| x * k));
+            Some(w)
+        }
+        _ => None,
+    };
+    if knots.len() != poles.len() + p + 1 {
+        return None;
+    }
+    let mut out = c1.clone();
+    out.knots = knots;
+    out.poles = poles;
+    out.weights = weights;
+    Some(out)
 }
 
 /// The spline c on [a, b]: a and b inserted to full multiplicity (Boehm),
