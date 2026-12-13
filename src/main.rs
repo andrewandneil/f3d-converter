@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use f3dconv::{container, features, fusion, neutron, sab, xref};
+use f3dconv::{container, facerefs, features, fusion, neutron, sab, xref};
 
 #[derive(Parser)]
 #[command(name = "f3dconv", about = "Convert an Autodesk Fusion .f3d to a parametric SolidCraft .sc document")]
@@ -107,6 +107,43 @@ fn dump(layer: &str, path: &str) -> Result<Value> {
                 "placed": placed.iter().map(|p| json!([p.comp, p.name, p.ancestors, p.matrix.iter().map(|x| r6(*x)).collect::<Vec<_>>(), p.guid])).collect::<Vec<_>>(),
                 "tree": occs.iter().map(|o| json!([o.occ, o.comp, o.name, o.parent, o.local.map(|m| m.iter().map(|x| r6(*x)).collect::<Vec<_>>()), o.shown, o.guid, at.get(&o.occ)])).collect::<Vec<_>>(),
                 "steps": steps,
+            })
+        }
+        "facerefs" => {
+            let d = fusion::load(path)?;
+            let bulk = c.design_bulk()?;
+            let ix = features::Index::new(bulk);
+            let smb: Vec<String> = c.names.iter().filter(|n| n.ends_with(".smb")).map(|n| n.rsplit('/').next().unwrap().to_string()).collect();
+            let key = |n: &String| neutron::find(bulk, &neutron::utf16(n), 0).unwrap_or(bulk.len());
+            let own = smb.iter().min_by_key(|n| key(n)).cloned();
+            let fi = facerefs::FaceIndex::new(&c, own.as_deref());
+            let rj = |rc: &facerefs::Recipe| json!([rc.kind, rc.rec, rc.groups,
+                rc.groups.first().map(|g| fi.faces(g).iter().map(|f| f.index).collect::<Vec<_>>())]);
+            let mut feats = Vec::new();
+            let mut known = indexmap::IndexMap::new();
+            let mut order = Vec::new();
+            for f in &d.features {
+                let Some(rec) = f.rec else { continue };
+                let mut tags: Vec<i128> = facerefs::feature_tags(&ix, rec).into_iter().collect();
+                tags.sort();
+                if f.kind == "extrude" {
+                    order.push(f.eid.unwrap_or(0));
+                    if tags.len() == 1 {
+                        known.insert(f.eid.unwrap_or(0), tags[0]);
+                    }
+                }
+                feats.push(json!([f.name(), rec, tags,
+                    facerefs::feature_recipes(&ix, rec, &[]).iter().map(rj).collect::<Vec<_>>(),
+                    f.face_input.map(|x| facerefs::input_recipes(&ix, x, 3).iter().map(rj).collect::<Vec<_>>())]));
+            }
+            let assigned = facerefs::assign_tags(&order, &known, fi.tools.keys().copied());
+            let mut at: Vec<(u64, i128)> = assigned.into_iter().collect();
+            at.sort();
+            json!({
+                "own": own,
+                "by_tags": fi.by_tags.iter().map(|(k, v)| json!([k, v.iter().map(|f| f.index).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+                "tools": fi.tools.iter().map(|(k, v)| json!([k, v.iter().map(|(b, p)| json!([b.index, p.as_ref().map(|p| p.index)])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+                "features": feats, "assigned": at,
             })
         }
         _ => anyhow::bail!("unknown layer {layer}"),

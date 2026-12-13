@@ -8,7 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from f3dconv import container, fusion, neutron, sab, xref  # noqa: E402
+from f3dconv import container, facerefs, fusion, neutron, sab, xref  # noqa: E402
 
 
 def r6(x):
@@ -80,6 +80,36 @@ def dump(layer, path):
                 "tree": [[o.occ, o.comp, o.name, o.parent, [r6(x) for x in o.local] if o.local else None, o.shown,
                           o.guid, at.get(o.occ)] for o in occs],
                 "steps": steps}
+    if layer == "facerefs":
+        import zipfile
+        from f3dconv.features import Index
+        D = fusion.load(path)
+        b = c.design.bulk
+        ix = Index(b)
+        smb = [n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(path).namelist() if n.endswith(".smb")]
+        own = min(smb, key=lambda n: b.find(n.encode("utf-16le")) % (len(b) + 1), default=None)
+        fi = facerefs.FaceIndex(path, own)
+
+        def rj(rc):
+            return [rc.kind, rc.rec, [[list(t) for t in g] for g in rc.groups],
+                    [f.index for f in fi.faces(rc.groups[0])] if rc.groups else None]
+        feats, known, order = [], {}, []
+        for f in D.features:
+            if not f.rec:
+                continue
+            tags = sorted(facerefs.feature_tags(ix, f.rec))
+            if f.kind == "extrude":
+                order.append(f.eid or 0)
+                if len(tags) == 1:
+                    known[f.eid or 0] = tags[0]
+            fin = getattr(f, "face_input", None)
+            feats.append([f.name, f.rec, tags, [rj(r) for r in facerefs.feature_recipes(ix, f.rec)],
+                          [rj(r) for r in facerefs.input_recipes(ix, fin)] if fin is not None else None])
+        assigned = sorted(facerefs.assign_tags(order, known, fi.tools).items())
+        return {"own": own,
+                "by_tags": [[sorted([list(t) for t in k]), [f.index for f in v]] for k, v in fi.by_tags.items()],
+                "tools": [[k, [[bb.index, p.index if p is not None else None] for bb, p in v]] for k, v in fi.tools.items()],
+                "features": feats, "assigned": [list(x) for x in assigned]}
     raise SystemExit(f"unknown layer {layer}")
 
 

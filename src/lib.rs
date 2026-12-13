@@ -2,6 +2,7 @@
 //! parametric SolidCraft `.sc` documents.
 
 pub mod container;
+pub mod facerefs;
 pub mod features;
 pub mod fusion;
 pub mod geom;
