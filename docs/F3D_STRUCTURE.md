@@ -275,6 +275,23 @@ Join, cut and new body are confirmed by geometry; intersect is inferred.
   placements that name a component.
 - **Inserted designs.** These are linked designs. Their timeline is not
   in this file, only their components, placements and final bodies.
+- **The occurrence tree.** Each class-309 occurrence refers to the
+  component it places and to the class-435 record of the component it sits
+  in (that component's id + 1; the root's for a top-level occurrence). Some
+  carry their own 4×4 (row-major, cm, in the parent); these can be stale
+  against the 403 world placement, which wins where there is one.
+- **Hidden occurrences.** Fusion writes a class-403 placement only for
+  occurrences it draws. One with none is hidden: it is missing from Fusion's
+  own STEP export and from the preview, and is placed hidden here. No
+  visibility flag was found in the bulk stream.
+- **When an occurrence is placed.** The first timeline item whose
+  references reach the occurrence (or its id + 1).
+- **Pasted copies.** A component pasted as a copy (`CutPaste` in the
+  timeline) has its own feature list and its own history blob
+  (`<component name>…smb`), named after the component, and no final-body
+  blob. Its features keep the original's names and parameters but get new
+  tags, and carry no ASM states, so their cache entries bind by timeline
+  position instead.
 
 ### Face and edge references (recipes)
 
@@ -307,6 +324,21 @@ holds a class-452 **recipe**:
   456).
 - **Tool bodies.** The cache's tool bodies are tagged too. That finds the
   tool of a feature past the marker, which the state order cannot.
+
+### Work planes
+
+A `WorkPlane` record refers to a class-306 record that holds the plane's
+placed frame: a 4×4 row-major matrix of doubles at payload offset 66, in
+cm. Its first two columns are the plane's x and y directions, the third
+its normal, the fourth its origin. How the plane was defined (offset, at an
+angle, …) sits in the other records it refers to (classes 274, 425, 268),
+not decoded yet.
+
+### Offset faces
+
+An `OffsetFaces` record (class 468) has the usual feature header. Its span
+holds the distance (`-0.1 mm`, role tag `distance`, parameter `dN`) and
+one face recipe (class 268) per face it moves.
 
 ### Body records
 
@@ -580,6 +612,13 @@ each entity is a tagged field list:
 - **Tori** (`torus-surface`): centre, axis, major radius, minor radius.
 - **Face tags.** Final faces carry a `generic_tag_attrib_def` whose numbers
   group the faces each feature made (all rounds of one fillet share one).
+- **Edge ranges.** An edge keeps its parameter range on its curve. Where
+  the edge runs against the curve the range is sometimes negated and
+  sometimes not, and on a closed curve it can sit up to one period below
+  the curve's start. The range whose ends land on the edge's vertices is
+  the right one. A STEP reader trims a closed curve between the vertices
+  whichever way round it likes, so the writer cuts such an edge's piece of
+  the spline out (knot insertion) instead of handing over the whole curve.
 
 Body records in the recipe carry no geometry. A STEP export names bodies
 after their component.
@@ -617,8 +656,10 @@ record is then an appearance id, not a name.
 | extrude header (operation, extent, direction, start) | understood |
 | profile picks and the region tree | understood (stored regions can be stale) |
 | face and edge references (recipes), face tags | understood |
-| sweep, offset faces, components, snapshots, inserted designs | located, not decoded |
+| offset faces (distance, faces), work-plane frames | understood |
+| work-plane definitions, `Position`, `CutPaste` | located, not decoded |
+| sweep | located, not decoded |
 | ASM SAB | planes, cylinders, cones, spheres, tori, lines, arcs, ellipses, exact B-splines |
 | timeline order and marker | understood (class-410 list) |
-| components, occurrences, placements, inserted designs | understood |
+| components, occurrences, placements, inserted designs, hidden occurrences, pasted copies | understood |
 | sketch text | understood |

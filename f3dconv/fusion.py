@@ -30,11 +30,11 @@ from dataclasses import dataclass, field
 from . import sab
 from .container import open_f3d
 
-MARKERS = ("Extrude", "Fillet", "Chamfer", "Mirror", "WorkPlane", "Sketch",
+MARKERS = ("Extrude", "Fillet", "Chamfer", "Mirror", "WorkPlane", "Sketch", "OffsetFaces",
            "Revolve", "Hole", "Shell", "Combine", "Split", "Move", "Pattern")
 PARAM_TAGS = ("AlongDistance", "Distance", "Distance 1", "Distance 2", "Radius", "Side1Offset", "Side2Offset",
               "ProfileOffset", "TaperAngle", "countU", "mirrorStitchTolerance",
-              "TangencyWeight", "Side1Distance", "Side2Distance")
+              "TangencyWeight", "Side1Distance", "Side2Distance", "distance")
 GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\$?$")
 
 
@@ -62,7 +62,8 @@ class Feature:
     @property
     def name(self):
         base = {"extrude": "Extrude", "fillet": "Fillet", "chamfer": "Chamfer",
-                "mirror": "Mirror", "work_plane": "Plane", "sketch": "Sketch"}
+                "mirror": "Mirror", "work_plane": "Plane", "sketch": "Sketch",
+                "offset_faces": "OffsetFaces"}
         return f"{base.get(self.kind, self.kind.title())}{self.ordinal}"
 
 
@@ -129,7 +130,8 @@ def parse_features(bulk: bytes):
     marks = [(o, m) for o, m in marks
              if not (m == "Sketch" and o < bulk.find(b"SketchesRoot") + 4000)]
     kinds = {"Extrude": "extrude", "Fillet": "fillet", "Chamfer": "chamfer",
-             "Mirror": "mirror", "WorkPlane": "work_plane", "Sketch": "sketch"}
+             "Mirror": "mirror", "WorkPlane": "work_plane", "Sketch": "sketch",
+             "OffsetFaces": "offset_faces"}
     feats = []
     for k, (off, m) in enumerate(marks):
         s = off + 4 + 2 * len(m)

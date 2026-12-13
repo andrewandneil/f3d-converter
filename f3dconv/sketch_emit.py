@@ -640,8 +640,8 @@ class SketchEmitter:
                     self.warn.append(f"dimension {dm.id} {kw}: {str(e2)[:160]}")
                     continue
             made += 1
-            fname = self.pnames.get(dm.param) or self.pnames.get(dm.id + 1) \
-                or self.pnames.get(dm.id)
+            fname = self.pnames.get(getattr(dm, "param_rec", None)) or \
+                self.pnames.get(dm.param) or self.pnames.get(dm.id + 1) or self.pnames.get(dm.id)
             if r.get("param") and fname:
                 self.renames.append((r["param"], fname))
         return made

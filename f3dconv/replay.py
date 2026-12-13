@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 from . import profiles as PR
 from . import facerefs as FREF
@@ -1076,6 +1077,39 @@ class Replay:
 
     # -- extrude ---------------------------------------------------------------
     def extrude(self, f):
+        """An extrude, with the inputs Fusion keeps as parameters even when
+        they change nothing (a 0° taper, a 0 mm offset) as SolidCraft
+        parameters too, so each of Fusion's dN has its place."""
+        solid = self.d.cmd.solid
+        plain = solid.extrude
+        extra = {}
+        if f.params.get("TaperAngle"):
+            extra["taper"] = _signed(f.params["TaperAngle"])
+        if f.params.get("Side1Offset"):
+            extra["to_offset"] = _signed(f.params["Side1Offset"])
+        if f.params.get("ProfileOffset") and _num(f.params["ProfileOffset"]) == 0:
+            extra["start_offset"] = _signed(f.params["ProfileOffset"])
+
+        def extrude(**kw):
+            if kw.get("name") != f.name or not extra:
+                return plain(**kw)
+            add = {k: v for k, v in extra.items() if k not in kw and
+                   (k != "to_offset" or "to" in kw) and
+                   (k != "taper" or not kw.get("thin"))}
+            if not add:
+                return plain(**kw)
+            try:
+                return plain(**kw, **add)
+            except Exception:  # noqa: BLE001 - as it was, without them
+                return plain(**kw)
+
+        solid.extrude = extrude
+        try:
+            return self._extrude(f)
+        finally:
+            solid.extrude = plain
+
+    def _extrude(self, f):
         if f.spec is not None and f.name in self.rep.get("tag_bound", []):
             # tools found by tag: if they do not fit the sketch as it is now,
             # build as with nothing cached
@@ -3337,6 +3371,27 @@ class Replay:
         self.work_planes[f.eid] = f.name
         self.rep["features"].append(f.name)
 
+    def offset_faces(self, f):
+        """Fusion's Offset Faces: the faces its recipes name, moved along
+        their normals by its distance."""
+        dist = f.params.get("distance")
+        if dist is None:
+            self.rep["warnings"].append(f"{f.name}: no distance decoded; skipped")
+            return
+        pts = []
+        for rc in self._recipes(f):
+            if rc.kind != "face" or not rc.groups:
+                continue
+            got = self._ref_face(rc.groups[0])
+            if got and all(norm(sub(got[0], q)) > 1e-6 for q in pts):
+                pts.append(got[0])
+        if not pts:
+            self.rep["warnings"].append(f"{f.name}: its faces not found; skipped")
+            return
+        self.d.cmd.solid.offset_face(faces=[list(q) for q in pts], distance=_signed(dist),
+                                     name=f.name, **self._scope(pts))
+        self.rep["features"].append(f.name)
+
     def mirror(self, f):
         if f.eid not in self.mirror_plane:
             return
@@ -3552,6 +3607,8 @@ class Replay:
                 self.work_plane(f)
             elif f.kind == "mirror":
                 self.mirror(f)
+            elif f.kind == "offset_faces":
+                self.offset_faces(f)
             else:
                 self.rep["warnings"].append(f"{f.name}: unsupported feature type")
         except Exception as e:  # noqa: BLE001
@@ -3573,6 +3630,15 @@ class Replay:
             rp.tmp_dirs = []
             rp.only_component = E.component
             rp.body_alias = {}
+            if rp.cache is not None and not rp.cache.finals and self.cache is not None \
+                    and os.environ.get("F3D_COPYFIN", "1") == "1":
+                # a pasted copy keeps no final bodies of its own; it lies where
+                # the original does and shares its history up to the paste, so
+                # the original's final rounds and faces stand in for its own
+                rp.cache.finals = list(self.cache.finals)
+                rp.finals_borrowed = True
+                rp.final_tori = []
+                rp.final_planes, rp.final_cyls = rp._final_geometry()
             self.exclude_components = tuple(getattr(self, "exclude_components", ())) + \
                 (E.component,)
             self.others.append(rp)
@@ -3613,8 +3679,7 @@ class Replay:
             self.rep["warnings"][i] = f"{rp.D.component}: {self.rep['warnings'][i]}"
         if before is None:
             return
-        roles = {"Distance": ("AlongDistance", "Distance", "Distance 1"),
-                 "Radius": ("Radius",), "Distance 2": ("Distance 2",)}
+        roles = ROLES
         try:
             plist = self.d.cmd.parameters.list().get("parameters", [])
         except Exception:  # noqa: BLE001
@@ -3754,8 +3819,7 @@ class Replay:
         """Give SolidCraft's dimension parameters Fusion's names (d1, d2, ...),
         moving any SolidCraft parameter that already holds such a name aside."""
         # feature parameters: SolidCraft's (feature, input) -> Fusion's role tag
-        roles = {"Distance": ("AlongDistance", "Distance", "Distance 1"),
-                 "Radius": ("Radius",), "Distance 2": ("Distance 2",)}
+        roles = ROLES
         by_name = {f.name: f for f in self.D.features}
         try:
             plist = self.d.cmd.parameters.list().get("parameters", [])
@@ -3771,21 +3835,28 @@ class Replay:
                     self.param_renames.append((p["name"], f.param_names[tag]))
                     break
         want = dict(self.param_renames)
-        if not want:
-            return
         try:
-            have = [p["name"] for p in self.d.cmd.parameters.list().get("parameters", [])]
+            plist = self.d.cmd.parameters.list().get("parameters", [])
         except Exception:  # noqa: BLE001
-            have = []
+            plist = []
+        have = [p["name"] for p in plist]
         targets = set(want.values())
         taken = set(have)
+        # SolidCraft names a feature's parameters d1, d2, ... on its own: a
+        # dN left on a step Fusion has no parameter for (a fillet's tool, a
+        # trim) would read as Fusion's dN, which is something else
+        auto = {p["name"] for p in plist if p.get("source") in ("feature", "sketch")
+                and re.fullmatch(r"d\d+", p["name"]) and p["name"] not in want
+                and p["name"] not in targets}
         for nm in have:
-            if nm in targets and nm not in want:
+            if (nm in targets or nm in auto) and nm not in want:
                 k = 1
                 while f"sc_{nm}_{k}" in taken:
                     k += 1
                 self.d.cmd.parameters.change(name=nm, new_name=f"sc_{nm}_{k}")
                 taken.add(f"sc_{nm}_{k}")
+        if auto:
+            self.rep["parameters_set_aside"] = len(auto)
         tmp = {}
         for src, dst in want.items():
             t = f"tmp_{dst}"
@@ -3794,6 +3865,13 @@ class Replay:
         for t, dst in tmp.items():
             self.d.cmd.parameters.change(name=t, new_name=dst)
         self.rep["renamed_parameters"] = len(tmp)
+
+
+# SolidCraft's feature input -> the role tags Fusion gives that input's dN
+ROLES = {"Distance": ("AlongDistance", "Distance", "Distance 1", "distance"),
+         "Radius": ("Radius",), "Distance 2": ("Distance 2",),
+         "Taper angle": ("TaperAngle",), "Start offset": ("ProfileOffset",),
+         "To offset": ("Side1Offset",)}
 
 
 def _split_top(name, sep="|"):
@@ -3866,6 +3944,11 @@ def _bbox_eq(a, b, tol=1e-3):
 def _mag(expr):
     e = expr.strip()
     return e[1:].strip() if e.startswith("-") else e
+
+
+def _signed(expr):
+    """An expression as Fusion holds it, sign included ("-0.1 mm")."""
+    return expr.strip()
 
 
 def _num(expr):

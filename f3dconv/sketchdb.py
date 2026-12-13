@@ -98,6 +98,7 @@ class Dimension:
     orient: int = 0
     text_at: tuple | None = None  # label position, sketch-local mm
     driven: bool = False          # a reference dimension (measures, drives nothing)
+    param_rec: int | None = None  # its parameter's class-308 record (the dN's entity id)
 
 
 @dataclass
@@ -484,6 +485,26 @@ def parse_dimension(eid, r, kind):
                      text_at=text_at)
 
 
+def _param_record(R, param, eid):
+    """The class-308 record of a dimension's parameter (the entity the
+    parameter table names dN): the one beside the dimension's CommonData
+    reference that refers to it; else the first 308 record just after the
+    dimension's own."""
+    if param:
+        key = b"\x01" + struct.pack("<Q", param)
+        for x in (param + 1, param - 1, param + 2, param - 2):
+            rs = R.by_id.get(x)
+            if rs and rs[0][0] == "308":
+                r = R.body(x)
+                if r and r.find(key) >= 0:
+                    return x
+    for x in range(eid + 1, eid + 4):
+        rs = R.by_id.get(x)
+        if rs and rs[0][0] == "308":
+            return x
+    return None
+
+
 def _param_driven(R, param) -> bool:
     """A dimension parameter's class-308 record (its name, expression and
     'dN'): the u32 six bytes after the expression string is 1 for a driven
@@ -634,6 +655,7 @@ def load_sketches(bulk: bytes, sketch_ids) -> dict:
             d = parse_dimension(i, r, kind)
             if d:
                 d.driven = _param_driven(R, d.param)
+                d.param_rec = _param_record(R, d.param, i)
                 sk.dimensions.append(d)
         out[sid] = sk
     return out

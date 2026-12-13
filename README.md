@@ -13,9 +13,13 @@ STEP. It replays Fusion's timeline from the F3D alone, with the same:
   - Fusion's **geometric constraints**;
   - **dimensions driven by Fusion's own expressions**, under Fusion's parameter
     names (`d1`, `d2`, …);
+- **components**: the timeline's own component, components pasted as copies
+  (each replayed from its own history), inserted designs placed at the
+  timeline position that inserts them, and parts Fusion keeps hidden, placed
+  hidden
 - **user parameters** with their expressions and dependencies
 - **feature inputs**, also named as in Fusion (extrude distances, fillet radii,
-  one- and two-distance chamfers, mirrors, work planes)
+  one- and two-distance chamfers, mirrors, work planes, offset faces)
 - **geometry**, checked against Fusion's own STEP exports
 
 This is a clean-room reverse-engineering project. No Autodesk code, SDK, API
@@ -30,7 +34,7 @@ designs.
 
 ## Status
 
-Verified on two private sample designs (not distributed with this repo):
+Verified on three private sample designs (not distributed with this repo):
 
 - **`cob_led_assembly.f3d`** (23 timeline items, 5 bodies):
   - Every body matches the STEP in name, volume and face count.
@@ -42,6 +46,30 @@ Verified on two private sample designs (not distributed with this repo):
   - The volume matches the STEP.
   - The sketch is fully constrained.
 
+- **A larger multi-component design** (271 timeline items, a timeline marker,
+  two pasted copies of the main component, inserted and hidden parts):
+  - The main body at the marker is within 0.01 mm³ of Fusion's final body
+    (28609.91 mm³); it has one face more (a sliver and a face split
+    differently).
+  - A hidden root part imports as a closed solid that matches Fusion's.
+  - Parameters: 249 of Fusion's 280 dimension and feature parameters (the
+    copies' included) are in the document under Fusion's own `dN` name, on
+    the same sketch or feature, with the same value; no SolidCraft parameter
+    holds a `dN` name Fusion uses for something else. Not carried over:
+    fillet tangency weights (SolidCraft's constant fillet has none), the
+    radius of fillets built as profile cuts, work-plane angles, and
+    reference (driven) sketch dimensions.
+  - Feature names, sketches and work planes follow Fusion's timeline order.
+    The steps SolidCraft needs for one Fusion fillet or chamfer sit in a
+    timeline folder named after it.
+  - The pasted copies replay from their own history. They keep no final
+    bodies, so their fillets are emulated from the original's final rounds,
+    which lie in the same place.
+  - Still open: Fusion's `Position` (captured position) and `CutPaste`
+    timeline items are not reproduced as items (their effect, the parts'
+    placements and the copies, is), and how a work plane was defined is not
+    decoded (it is built where Fusion placed it).
+
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.
 
@@ -50,11 +78,16 @@ rebuilds the model.
 | `.f3d` container, Neutron Meta/Bulk streams, entity index | complete |
 | parameters: names, values, expressions | complete |
 | timeline: feature kinds, names, order, inputs, body names | complete |
-| ASM SAB B-rep reader (`.smb` feature cache, `.smbh` final bodies) | complete for planes, cylinders, cones, lines, arcs |
+| ASM SAB B-rep reader (`.smb` feature cache, `.smbh` final bodies) | planes, cylinders, cones, tori, lines, arcs, B-splines (rational too) |
+| B-rep → STEP writer (for parts imported as bodies) | complete; edges on part of a spline are trimmed to their range |
+| components: occurrence tree, transforms, drawn vs hidden, pasted copies | decoded and replayed |
+| inserted designs (XRefs) | placed from their final bodies, at their timeline position |
 | sketch entities, plane, construction and projected flags | complete |
 | sketch constraints | coincident, concentric, parallel, perpendicular, horizontal, vertical, equal and midpoint all verified; collinear, tangent and symmetry mapped but not seen in the samples |
 | sketch dimensions (linear, diameter, angular) with label positions | complete |
-| extrude, fillet, chamfer, mirror, work-plane replay | complete for the samples |
+| extrude, fillet, chamfer, mirror, work-plane replay | complete for the samples; fillets SolidCraft refuses are emulated from Fusion's final round |
+| offset faces | decoded and replayed |
+| CutPaste, Position timeline items | effect reproduced, not as items |
 | revolve, sweep, loft, shell, patterns, splines | not yet seen in the samples |
 
 Known differences that come from SolidCraft, not from the converter:
@@ -62,6 +95,8 @@ Known differences that come from SolidCraft, not from the converter:
 - SolidCraft keeps two coincident fillet faces that Fusion merges into one, so
   the lever has 12 faces against Fusion's 11. The shape and volume are the
   same.
+- Body names must be unique across a SolidCraft design, so a pasted copy's
+  `Body1` becomes `Body1 (2)`.
 - SolidCraft's topological naming can lose an edge pick after a big upstream
   edit. For example, editing the cob's `d1` breaks `Chamfer3`.
 
@@ -102,6 +137,9 @@ f3dconv/
   sab.py          ASM SAB binary B-rep reader
   sketchdb.py     Fusion sketch entities, constraints, dimensions
   sketch_emit.py  rebuilds a decoded sketch in SolidCraft
+  facerefs.py     Fusion's face/edge references, by B-rep tag
+  xref.py         occurrences, inserted designs, hidden parts
+  stepout.py      writes SAB bodies as STEP (for import into SolidCraft)
   replay.py       replays the timeline into a SolidCraft document
   cli.py          command line
   emit.py, decode.py, reconstruct.py, ir.py, geometry.py
