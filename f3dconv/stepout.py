@@ -245,34 +245,45 @@ class _Body:
 def _edge_piece(e):
     """The part of a spline an edge runs along, as a spline of its own: a
     reader trims a closed curve between the edge's vertices whichever way
-    round it likes. ACIS keeps the edge's range on its curve (negated when
-    the edge runs against it; below the curve's start on a closed one, a
-    period on)."""
+    round it likes. ACIS keeps the edge's range on its curve, negated when
+    the edge runs against it (on some curves, not on others), and on a
+    closed curve as much as a period below its start; the range taken is
+    the one whose ends are the edge's vertices."""
     c = e.curve
     if c is None or c.kind != "spline" or not getattr(c, "knots", None):
         return c
     k0, kn = c.knots[0], c.knots[-1]
-    a, b = e.params
-    if e.sense_reversed:
-        a, b = -b, -a
-    if a > b:
-        a, b = b, a
-    eps = 1e-9 * max(1.0, abs(kn - k0))
-    if a < k0 - eps and _dist(c.poles[0], c.poles[-1]) < 1e-9:
-        a, b = a + (kn - k0), b + (kn - k0)
-    a, b = max(a, k0), min(b, kn)
-    if (a <= k0 + eps and b >= kn - eps) or b - a <= eps:
+    per = kn - k0
+    eps = 1e-9 * max(1.0, abs(per))
+    closed = _dist(c.poles[0], c.poles[-1]) < 1e-9
+    a0, b0 = e.params
+    if abs(b0 - a0) <= eps:
         return c
-    try:
-        q = _bspline_piece(c, a, b)
-    except Exception:  # noqa: BLE001 - the whole curve, as before
-        return c
-    # only where the piece runs between the edge's own vertices
-    ends = {tuple(q.poles[0]), tuple(q.poles[-1])}
-    tol = 1e-6 * max(1.0, max(abs(x) for pt in c.poles for x in pt))
-    if all(any(_dist(v, x) < max(tol, 1e-6) for x in ends) for v in (e.start, e.end)) and \
-            _dist(q.poles[0], q.poles[-1]) > 1e-9:
-        return q
+    tol = max(1e-6, 1e-7 * max(abs(x) for pt in c.poles for x in pt))
+    cands = [(-b0, -a0), (a0, b0)] if e.sense_reversed else [(a0, b0), (-b0, -a0)]
+    for a, b in cands:
+        if a > b:
+            a, b = b, a
+        if closed:
+            while a < k0 - eps:
+                a, b = a + per, b + per
+            while b > kn + eps:
+                a, b = a - per, b - per
+        if a < k0 - eps or b > kn + eps:
+            continue
+        a, b = max(a, k0), min(b, kn)
+        if a <= k0 + eps and b >= kn - eps:
+            if closed and _dist(e.start, e.end) < tol:
+                return c
+            continue
+        try:
+            q = _bspline_piece(c, a, b)
+        except Exception:  # noqa: BLE001
+            continue
+        ends = (q.poles[0], q.poles[-1])
+        if all(any(_dist(v, x) < tol for x in ends) for v in (e.start, e.end)) and \
+                _dist(ends[0], ends[1]) > tol:
+            return q
     return c
 
 
