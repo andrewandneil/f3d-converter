@@ -138,9 +138,91 @@ class SketchEmitter:
             except Exception as e:  # noqa: BLE001
                 self.warn.append(f"fix projected: {str(e)[:160]}")
 
-    def check_drift(self, tol=1e-6):
+    def check_drift(self, tol=1e-6, settle=True):
         """How far the solved sketch's points sit from Fusion's: the largest
-        miss; each point off by more than tol is a warning."""
+        miss; each point off by more than tol is a warning. A point the
+        constraints leave free (Fusion's sketch is not fully constrained
+        there) can solve elsewhere than where Fusion left it: such points are
+        dragged back to Fusion's place, within the constraints, first."""
+        if settle:
+            for _, pid, ref in self._drifted(tol)[:20]:
+                self._settle(pid, ref, tol)
+        return self._report_drift(tol)
+
+    def _settle(self, pid, ref, tol):
+        """Drag `ref` to Fusion's place. Where SolidCraft's solver holds it
+        (a redundant pair, as a line through a point on a perpendicular line
+        that is also kept perpendicular: Fusion accepts it, SolidCraft's
+        solver settles on the zero-length answer), the redundant constraint on
+        its curve goes (one whose removal leaves the degrees of freedom as
+        they were), and the point is dragged again."""
+        to = self.xy(self.sk.points[pid].xy)
+        sk = self.d.cmd.sketch
+
+        def here():
+            try:
+                info = sk.inspect(sketch=self.name)
+            except Exception:  # noqa: BLE001
+                return None, None
+            for p in info.get("points", []):
+                if p["id"] == ref:
+                    return math.dist(p["at"], to), info
+            return None, info
+
+        def drag():
+            try:
+                sk.drag(entity=ref, to=to, sketch=self.name)
+            except Exception:  # noqa: BLE001
+                pass
+            return here()
+
+        d0, info = drag()
+        if d0 is None or d0 <= tol or info is None:
+            return
+        cvs = [c["id"] for c in info.get("curves", [])]
+        mine = {i for i, c in enumerate(info.get("curves", []))
+                if ref.split(".")[0] == c["id"]}
+        cands = [k for k in info.get("constraints", [])
+                 if k.get("type") in ("perpendicular", "parallel")
+                 and (k.get("a") in mine or k.get("b") in mine)]
+        dof = info.get("dof")
+        for k in cands:
+            try:
+                self.d.cmd.edit.checkpoint(name="settle")
+                sk.delete(entities=[k["id"]], sketch=self.name)
+            except Exception:  # noqa: BLE001
+                continue
+            d1, info1 = drag()
+            if d1 is not None and d1 <= tol and info1 and info1.get("dof") == dof:
+                self.warn.append(f"{k['name']} on {cvs[next(iter(mine))]} left out: redundant, "
+                                 f"and SolidCraft's solver held point {pid} {d0:.3f} mm "
+                                 "from Fusion's place with it")
+                return
+            try:
+                self.d.cmd.edit.restore_checkpoint(name="settle")
+            except Exception:  # noqa: BLE001
+                return
+
+    def _drifted(self, tol):
+        try:
+            info = self.d.cmd.sketch.inspect(sketch=self.name)
+        except Exception:  # noqa: BLE001
+            return []
+        at = {p["id"]: p["at"] for p in info.get("points", [])}
+        for c in info.get("curves", []):
+            for k in ("start", "end", "center"):
+                if c.get(k) and c.get(k + "_at"):
+                    at.setdefault(c[k], c[k + "_at"])
+        off = []
+        for pid, ref in self.pt.items():
+            if ref == "origin" or ref not in at or pid not in self.sk.points:
+                continue
+            d = math.dist(at[ref], self.xy(self.sk.points[pid].xy))
+            if d > tol:
+                off.append((d, pid, ref))
+        return sorted(off, reverse=True)
+
+    def _report_drift(self, tol):
         try:
             info = self.d.cmd.sketch.inspect(sketch=self.name)
         except Exception:  # noqa: BLE001

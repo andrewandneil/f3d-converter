@@ -71,6 +71,9 @@ Verified on three private sample designs (not distributed with this repo):
     them: fillet tangency weights, offsets on through-all extents, reference
     (driven) sketch dimensions, and the radius of the fillets built as
     profile cuts.
+  - Every sketch point solves to Fusion's position (within 1e-6 mm), the
+    copies' sketches included. Each timeline's bodies carry Fusion's
+    physical material (steel here), so mass matches.
   - Feature names, sketches and work planes follow Fusion's timeline order.
     The steps SolidCraft needs for one Fusion fillet or chamfer sit in a
     timeline folder named after it.
@@ -109,6 +112,11 @@ Known differences that come from SolidCraft, not from the converter:
   same.
 - Body names must be unique across a SolidCraft design, so a pasted copy's
   `Body1` becomes `Body1 (2)`.
+- Where a sketch holds a redundant pair Fusion accepts (a line through a
+  point on a perpendicular line, kept perpendicular as well), SolidCraft's
+  solver settles on a zero-length line. The converter leaves the redundant
+  constraint out (one whose removal leaves the degrees of freedom as they
+  were), drags the point back to Fusion's place and reports it.
 - SolidCraft's topological naming can lose an edge pick after a big upstream
   edit. For example, editing the cob's `d1` breaks `Chamfer3`.
 
