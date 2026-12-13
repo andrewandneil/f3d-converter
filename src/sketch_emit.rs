@@ -1005,6 +1005,8 @@ impl SketchEmitter {
 
     /// Arial / Liberation Sans cap height per em
     const CAP_HEIGHT: f64 = 0.716;
+    /// Liberation Sans's own capital height per em (1409 / 2048)
+    const LIBERATION_CAP: f64 = 0.688;
 
     /// fonts with Arial's / Times' / Courier's metrics, for when the original
     /// is not installed
@@ -1022,6 +1024,11 @@ impl SketchEmitter {
     /// capital height. A mirrored text is drawn, then mirrored about its up
     /// axis: SolidCraft keeps the mirrored copy as outlines, fixed in place.
     fn text(&mut self, d: &mut Session, t: &Text) -> Result<(), E> {
+        if let Some(bx) = t.box_wh {
+            if self.boxed_text(d, t, bx)? {
+                return Ok(());
+            }
+        }
         let loc = match t.centre.and_then(|c| self.sk.points.get(&c)) {
             Some(p) => p.xy,
             None => (
@@ -1071,6 +1078,123 @@ impl SketchEmitter {
         d.cmd("sketch.constraint.fix", json!({"entities": m.pointer("/created/curves").cloned().ok_or("'created'")?, "fixed": true}))?;
         self.warn.push(format!("text {} '{}': mirrored as in Fusion; kept as outlines (SolidCraft cannot mirror live text)", t.id, t.text));
         Ok(())
+    }
+
+    /// Fusion's line distance per em: Arial's ascent and descent
+    /// ((1854 + 434) / 2048); SolidCraft's, Liberation Sans's with its line
+    /// gap ((1854 + 434 + 67) / 2048)
+    const LINE_PITCH: f64 = 2288.0 / 2048.0;
+    const SC_LINE_PITCH: f64 = 2355.0 / 2048.0;
+
+    /// A text in a box (later Fusion releases): its height is the capital
+    /// height, it starts at the box's left edge with the first line's
+    /// capitals reaching the box's top, and its words wrap at the box's
+    /// width (a word wider than the box keeps a line of its own).
+    /// False: mirrored, drawn the other way.
+    fn boxed_text(&mut self, d: &mut Session, t: &Text, (w, h): (f64, f64)) -> Result<bool, E> {
+        let o = t.origin;
+        let up = (t.ydir.0, t.ydir.1);
+        let base = (o.0 + (h - t.height) * up.0, o.1 + (h - t.height) * up.1);
+        let c = self.xy(base);
+        let u = self.xy((base.0 + up.0, base.1 + up.1));
+        let (ux, uy) = (u[0] - c[0], u[1] - c[1]);
+        let bx = self.xy((base.0 + t.xdir.0, base.1 + t.xdir.1));
+        let along = (bx[0] - c[0], bx[1] - c[1]);
+        if along.0 * uy - along.1 * ux < 0.0 {
+            return Ok(false);
+        }
+        let ang = (-ux).atan2(uy).to_degrees();
+        let spacing = round(Self::LINE_PITCH / Self::SC_LINE_PITCH, 9);
+        let mut made: Option<Value> = None;
+        let mut used = "";
+        for font in [Some(t.font.as_str()), Self::substitute(&t.font), Some("")] {
+            let Some(font) = font else { continue };
+            // a substitute keeps Arial's advances per em, not its capital
+            // height: drawn at Arial's em, so lines are as long as Fusion's
+            let height = if font != t.font && Self::substitute(&t.font) == Some("Liberation Sans") { t.height * Self::LIBERATION_CAP / Self::CAP_HEIGHT } else { t.height };
+            let kw = json!({"text": t.text, "at": c, "height": round(height, 9), "angle": round(ang, 9),
+                            "align": "left", "vertical_align": "baseline", "line_spacing": spacing, "font": font});
+            match d.cmd("sketch.text", kw) {
+                Ok(r) => {
+                    made = Some(r);
+                    used = font;
+                    break;
+                }
+                Err(e) => {
+                    if e.0.contains("font") {
+                        continue;
+                    }
+                    self.warn.push(format!("text {} '{}': {}", t.id, t.text, cut(&e.0, 140)));
+                    return Ok(true);
+                }
+            }
+        }
+        let Some(made) = made.filter(|m| truthy(Some(m))) else { return Ok(true) };
+        if used != t.font {
+            let shown = if used.is_empty() { "the built-in font" } else { used };
+            self.warn.push(format!("text {} '{}': font {} not installed; used {}", t.id, t.text, t.font, shown));
+        }
+        let Some(link) = made.get("link").cloned() else { return Ok(true) };
+        // the words wrapped to the box, measured as drawn
+        let text = t.text.replace("\r\n", "\n").replace('\r', "\n");
+        let l = (along.0 * along.0 + along.1 * along.1).sqrt();
+        let dirv = (along.0 / l, along.1 / l);
+        let width = |d: &mut Session, s: &str| -> Result<(f64, f64), E> {
+            d.cmd("sketch.edit_text", json!({"link": link, "text": s}))?;
+            let ins = d.cmd("sketch.inspect", json!({}))?;
+            let ps: Vec<f64> = ins
+                .get("curves")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|cv| cv.get("link") == Some(&link))
+                .flat_map(|cv| ["start_at", "end_at"].into_iter().filter_map(|k| cv.get(k).and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|v| v.as_f64()).collect::<Vec<f64>>())).collect::<Vec<_>>())
+                .filter(|p| p.len() == 2)
+                .map(|p| (p[0] - c[0]) * dirv.0 + (p[1] - c[1]) * dirv.1)
+                .collect();
+            Ok((ps.iter().copied().fold(f64::INFINITY, f64::min), ps.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+        };
+        // Fusion's first glyph starts at the box's edge, with no side bearing
+        let ink = |d: &mut Session, s: &str| -> Result<f64, E> { width(d, s).map(|(a, b)| if a.is_finite() { b - a } else { 0.0 }) };
+        let shift = |d: &mut Session, s: &str| -> Result<(), E> {
+            let (lsb, _) = width(d, s)?;
+            if lsb.is_finite() && lsb.abs() > 1e-9 {
+                d.cmd("sketch.edit_text", json!({"link": link, "at": [c[0] - lsb * dirv.0, c[1] - lsb * dirv.1]}))?;
+            }
+            Ok(())
+        };
+        if ink(d, &text)? <= w + 1e-3 {
+            shift(d, &text)?;
+            return Ok(true);
+        }
+        // each of Fusion's lines wrapped at the box's width
+        let mut lines: Vec<String> = Vec::new();
+        for para in text.split('\n') {
+            let words: Vec<&str> = para.split(' ').filter(|w| !w.is_empty()).collect();
+            let Some(first) = words.first() else {
+                lines.push(String::new());
+                continue;
+            };
+            let mut cur = first.to_string();
+            for wd in &words[1..] {
+                let trial = format!("{cur} {wd}");
+                if ink(d, &trial)? <= w + 1e-3 {
+                    cur = trial;
+                } else {
+                    lines.push(std::mem::replace(&mut cur, wd.to_string()));
+                }
+            }
+            lines.push(cur);
+        }
+        if lines.join("\n") == text {
+            shift(d, &text)?;
+            return Ok(true);
+        }
+        shift(d, &lines.join("\n"))?;
+        if lines.len() > 1 {
+            self.warn.push(format!("text {} '{}': wrapped to its box as Fusion draws it ({} lines)", t.id, t.text, lines.len()));
+        }
+        Ok(true)
     }
 
     // -- dimensions ----------------------------------------------------------------

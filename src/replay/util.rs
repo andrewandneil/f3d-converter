@@ -426,7 +426,82 @@ fn d2(a: Q2, b: Q2) -> f64 {
     pyfmt::dist(&a, &b)
 }
 
+/// A point of a conic (start, apex, end, rho): a rational quadratic.
+pub fn conic_at(c: &Value, t: f64) -> Q2 {
+    let (a, b, x) = (at(c, "start_at"), at(c, "end_at"), at(c, "apex_at"));
+    let rho = c.get("rho").and_then(|r| r.as_f64()).unwrap_or(0.5).clamp(1e-6, 1.0 - 1e-6);
+    let w = rho / (1.0 - rho);
+    let (u, v, m) = ((1.0 - t) * (1.0 - t), 2.0 * w * t * (1.0 - t), t * t);
+    let den = u + v + m;
+    [(u * a[0] + v * x[0] + m * b[0]) / den, (u * a[1] + v * x[1] + m * b[1]) / den]
+}
+
+fn is_conic(c: &Value) -> bool {
+    ty(c) == "conic" && has(c, "apex_at")
+}
+
+/// The roots in [0, 1] of f along a conic: sign changes on a fine sampling,
+/// refined by bisection.
+fn conic_roots(c: &Value, f: &dyn Fn(Q2) -> f64) -> Vec<Q2> {
+    const N: usize = 256;
+    let mut out = Vec::new();
+    let mut t0 = 0.0;
+    let mut f0 = f(conic_at(c, 0.0));
+    for k in 1..=N {
+        let t1 = k as f64 / N as f64;
+        let f1 = f(conic_at(c, t1));
+        if f0 == 0.0 {
+            out.push(conic_at(c, t0));
+        } else if f0 * f1 < 0.0 {
+            let (mut lo, mut hi, mut flo) = (t0, t1, f0);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                let fm = f(conic_at(c, mid));
+                if fm * flo <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fm;
+                }
+            }
+            out.push(conic_at(c, 0.5 * (lo + hi)));
+        }
+        if k == N && f1 == 0.0 {
+            out.push(conic_at(c, t1));
+        }
+        t0 = t1;
+        f0 = f1;
+    }
+    out
+}
+
+/// The parameter of the point of a conic nearest p.
+fn conic_param(c: &Value, p: Q2) -> f64 {
+    const N: usize = 128;
+    let dist = |t: f64| d2(p, conic_at(c, t));
+    let k = (0..=N).min_by(|a, b| dist(*a as f64 / N as f64).total_cmp(&dist(*b as f64 / N as f64))).unwrap();
+    let (mut lo, mut hi) = (((k as f64) - 1.0).max(0.0) / N as f64, ((k as f64) + 1.0).min(N as f64) / N as f64);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let (m1, m2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(m1) < dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Distance from a point to a conic.
+fn conic_dist(p: Q2, c: &Value) -> f64 {
+    d2(p, conic_at(c, conic_param(c, p)))
+}
+
 pub fn on_curve(p: Q2, c: &Value, tol: f64) -> bool {
+    if is_conic(c) {
+        return conic_dist(p, c) < tol;
+    }
     if ty(c) == "line" || !has(c, "center_at") {
         return seg_dist(p, at(c, "start_at"), at(c, "end_at")) < tol;
     }
@@ -476,6 +551,21 @@ pub fn radius(c: &Value) -> f64 {
 
 /// Intersections of the full lines / circles carrying two sketch curves.
 pub fn crossings(a: &Value, b: &Value) -> Vec<Q2> {
+    if is_conic(a) || is_conic(b) {
+        let (cn, other) = if is_conic(a) { (a, b) } else { (b, a) };
+        if is_conic(other) {
+            // two conics meet at their ends here (glyph outlines)
+            return vec![];
+        }
+        if is_round(other) {
+            let (o, r) = (at(other, "center_at"), radius(other));
+            return conic_roots(cn, &|p| d2(p, o) - r);
+        }
+        let (p, q) = (at(other, "start_at"), at(other, "end_at"));
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let l = (dx * dx + dy * dy).sqrt().max(1e-300);
+        return conic_roots(cn, &|x| ((x[0] - p[0]) * dy - (x[1] - p[1]) * dx) / l);
+    }
     if !is_round(a) && !is_round(b) {
         let ([x1, y1], [x2, y2]) = (at(a, "start_at"), at(a, "end_at"));
         let ([x3, y3], [x4, y4]) = (at(b, "start_at"), at(b, "end_at"));
@@ -572,6 +662,17 @@ pub fn profile_poly(ids: &[String], curves: &IndexMap<String, Value>, n: usize, 
         for i in 0..m {
             let c = cs[(i + 1) % m];
             let (p0, p1) = (junction[i], junction[(i + 1) % m]);
+            if ty(c) == "conic" && has(c, "apex_at") {
+                // a rational quadratic from start to end about its apex,
+                // weight rho / (1 - rho) (text glyphs are drawn with these)
+                // only the piece between this loop's junctions on it
+                let (t0, t1) = (conic_param(c, p0), conic_param(c, p1));
+                pts.push(p0);
+                for k in 1..n {
+                    pts.push(conic_at(c, t0 + (t1 - t0) * k as f64 / n as f64));
+                }
+                continue;
+            }
             if !is_round(c) {
                 pts.push(p0);
                 continue;

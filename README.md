@@ -95,20 +95,28 @@ A fourth, saved by a later Fusion release, is listed last:
     `docs/FORMAT.md` §3a). Its tool bodies, one per letter for text, pair
     with the right extrudes.
   - 88 of the STEP's 90 bodies match it in shape (volume, box, faces):
-    every inserted part, and all but the two designed bodies. The second component sits where Fusion
-    places it: its own timeline is built in its own frame and the
-    component moved once every timeline is built (so the root's features,
-    built on the root's own sketches, do not move with it), and the
-    timeline recomputes with no failing feature.
-  - The main body is within 0.4% of Fusion's (168333 mm³ against 167690
-    mm³) and the second component's within 0.2% (30505 against 30541
-    mm³). Fusion's "through all" cuts that stop inside material, as its
-    cached tools show, are cut to that depth; an extrude of model faces
-    "to an object" takes the cached tool's length.
-  - **Not 1:1 yet.** The engraved text is drawn in Liberation Sans where
-    Fusion used Arial, which is not installed: 748 faces where the STEP has
-    1490. Some fillets find no edge. A PCB variant Fusion hides is placed
-    shown (where Fusion keeps that flag is not decoded yet).
+    every inserted part, and all but the two designed bodies. The second
+    component sits where Fusion places it: its own timeline is built in its
+    own frame and the component moved once every timeline is built (so the
+    root's features, built on the root's own sketches, do not move with
+    it), and the timeline recomputes with no failing feature.
+  - The main body is within 4.3 mm³ (0.003%) of Fusion's (167694.75 mm³
+    against 167690.45 mm³; 1458 faces against 1490), the second
+    component's within 0.12% (30505 against 30541 mm³).
+  - Its four engraved texts are live sketch texts, placed as Fusion draws
+    them: the capital height Fusion stores, starting at the text box's
+    edge with the first line's capitals at its top, words wrapped to the
+    box's width, lines at Arial's line distance. Each lies within 0.02 mm
+    of Fusion's cached letters. Arial is not installed here, so they are
+    drawn in Liberation Sans at Arial's em (same advances, slightly shorter
+    capitals): the face count difference is the letters' outlines.
+  - Fusion's "through all" cuts that stop inside material, as its cached
+    tools show, are cut to that depth; an extrude of model faces "to an
+    object" takes the cached tool's length.
+  - **Not 1:1 yet.** The second component has 241 faces where Fusion has
+    197, and two fillets (one in each component) find no edge. A PCB
+    variant Fusion hides is placed shown (where Fusion keeps that flag is
+    not decoded yet).
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.
@@ -123,6 +131,7 @@ rebuilds the model.
 | components: occurrence tree, transforms, drawn vs hidden, pasted copies | decoded and replayed |
 | inserted designs (XRefs) | placed from their final bodies, at their timeline position |
 | sketch entities, plane, construction and projected flags | complete |
+| sketch texts | font, height, placement, line breaks; the box (linked in older files, loose construction lines in later ones) sets where it starts and where it wraps |
 | sketch constraints | coincident, concentric, parallel, perpendicular, horizontal, vertical, equal and midpoint all verified; collinear, tangent and symmetry mapped but not seen in the samples |
 | sketch dimensions (linear, diameter, angular) with label positions | complete |
 | extrude, fillet, chamfer, mirror, work-plane replay | complete for the samples; fillets SolidCraft refuses are emulated from Fusion's final round |

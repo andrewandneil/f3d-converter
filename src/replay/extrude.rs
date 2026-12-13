@@ -597,6 +597,14 @@ impl Replay {
         let expr = f.params.get("AlongDistance").filter(|e| !e.is_empty()).cloned();
         let val = expr.as_deref().map(num);
         if sp.profiles.is_empty() {
+            // a sketch with no profile Fusion records (its text): the
+            // regions Fusion's cached tool starts from
+            let has_text = |s: &u64| self.dz.sketches.get(s).map(|k| !k.texts.is_empty()).unwrap_or(false);
+            if let Some(s) = sid.filter(|s| self.sketch_frame.contains_key(s) && has_text(s)) {
+                if self.extrude_tool_regions(f, s, &tools, expr.as_deref())? {
+                    return Ok(true);
+                }
+            }
             let ok = self.extrude_face(f, &tools, expr.as_deref())?;
             if !ok {
                 why.push("face extrude: no start face found".into());
@@ -742,6 +750,22 @@ impl Replay {
                 return Ok(false);
             };
             kw.insert("from_".into(), json!(rf.0));
+            if !tools.is_empty() {
+                // the start face at the far end of Fusion's tool: it runs
+                // back from that face, to the tool's other end
+                let n = mul(fr.n, sv as f64);
+                let hs: Vec<f64> = tools.iter().flat_map(|t| body_points(t)).map(|p| dot(n, p)).collect();
+                let (lo, hi) = (pymin(&hs), pymax(&hs));
+                let hf = dot(n, rf.0);
+                if hi - lo > TOL && (hf - hi).abs() < 1e-4 {
+                    kw.insert("direction".into(), json!(if sv > 0 { "negative" } else { "positive" }));
+                    if kw.contains_key("to") {
+                        if let Some(back) = self.tool_far(f, sid, &tools, -sv) {
+                            kw.insert("to".into(), json!(back.0));
+                        }
+                    }
+                }
+            }
             if let Some(off) = f.params.get("ProfileOffset").filter(|o| !o.is_empty()) {
                 if num(off).abs() > 1e-12 {
                     kw.insert("start_offset".into(), json!(off));
@@ -1150,6 +1174,62 @@ impl Replay {
     /// starts on that face: of its two caps across the extrude, the one lying
     /// on the model. If neither does here, the face is drawn in a sketch of
     /// its own and that is extruded, so the feature stays.
+    /// An extrude of a sketch's regions inside Fusion's cached profile, to
+    /// the tool's side.
+    fn extrude_tool_regions(&mut self, f: &Feature, sid: u64, tools: &[Rc<Body>], expr: Option<&str>) -> R<bool> {
+        if tools.is_empty() {
+            return Ok(false);
+        }
+        let sp = f.spec.clone().unwrap();
+        let fr = self.sketch_frame[&sid];
+        let Some(sv) = self.tool_side(f, sid, tools) else { return Ok(false) };
+        let dist = match expr {
+            Some(e) => mag(e),
+            None => match self.tool_span(tools, sp.direction) {
+                Some(t) if t > TOL => format!("{} mm", fmt_g(t, 6)),
+                _ => return Ok(false),
+            },
+        };
+        // every tool's start cap: Fusion caches one tool per letter
+        let faces: Faces2 = tools.iter().flat_map(|t| tool_start_cap(f, t, &fr)).map(|fc| face_loops_2d(&fc, &|q| fr.to2(q), 128)).collect();
+        if faces.is_empty() {
+            return Ok(false);
+        }
+        let sk = self.sketch_name[&sid].clone();
+        let mut seeds = self.profile_seeds(&sk, &faces, false, false).filter(|s| !s.is_empty());
+        if seeds.is_none() {
+            // the sketch draws differently now (a substitute font): the
+            // regions inside Fusion's profile
+            self.loose_area = None;
+            seeds = self.profile_seeds(&sk, &faces, true, false).filter(|s| !s.is_empty());
+            if let Some((got, want)) = self.loose_area {
+                if got < 0.8 * want {
+                    // not this sketch's regions (faces of the model, say)
+                    return Ok(false);
+                }
+                self.warn(format!("{}: the sketch draws differently from Fusion's cached profile ({:.2} mm2); its regions inside it make {:.2} mm2", f.name(), want, got));
+            }
+        }
+        let Some(seeds) = seeds else { return Ok(false) };
+        let mut kw = Map::new();
+        kw.insert("sketch".into(), json!(self.sketch_name[&sid]));
+        kw.insert("profiles".into(), json!(seeds.into_iter().map(|p| json!({"point": p})).collect::<Vec<_>>()));
+        kw.insert("name".into(), json!(f.name()));
+        kw.insert("direction".into(), json!(if sv > 0 { "positive" } else { "negative" }));
+        kw.insert("distance".into(), json!(dist));
+        kw.insert("operation".into(), json!(sp.operation));
+        if sp.operation == "new" {
+            if let Some(c) = &f.creates {
+                kw.insert("body_name".into(), json!(self.new_body_name(c)));
+            }
+        }
+        if self.solid_extrude(kw).is_err() {
+            return Ok(false);
+        }
+        self.feature_done(&f.name());
+        Ok(true)
+    }
+
     fn extrude_face(&mut self, f: &Feature, tools: &[Rc<Body>], expr: Option<&str>) -> R<bool> {
         if tools.is_empty() {
             if let Some(e) = expr {
@@ -1213,10 +1293,18 @@ impl Replay {
         let mut kw = Map::new();
         kw.insert("faces".into(), json!(picks));
         kw.insert("distance".into(), json!(mag(expr)));
+        if sp.operation == "cut" {
+            // a cut from model faces runs into the body (SolidCraft's
+            // positive is out along the face's normal)
+            kw.insert("direction".into(), json!("negative"));
+        }
         kw.insert("name".into(), json!(f.name()));
         kw.insert("operation".into(), json!(sp.operation));
         let r = self.solid_extrude(kw)?;
         self.name_face_sketch(f, &r);
+        if sp.operation == "cut" {
+            self.fix_empty_cut(f);
+        }
         self.feature_done(&f.name());
         Ok(true)
     }
@@ -1273,16 +1361,24 @@ impl Replay {
     }
 
     fn extrude_face_sketch(&mut self, f: &Feature, caps: &[(Cap, f64)], expr: &str) -> R<bool> {
-        let ((fc, fr, ip, _), _) = &caps[0];
+        let ((_, fr, _, _), _) = &caps[0];
+        let fr = *fr;
+        // every cap in the first one's plane (a text's letters), in one sketch
+        let mine: Vec<&(Cap, f64)> = caps.iter().filter(|((_, g, _, _), _)| (dot(g.n, fr.n).abs() - 1.0).abs() < 1e-9 && dot(fr.n, sub(g.o, fr.o)).abs() < 1e-6).collect();
+        if mine.len() < caps.len() {
+            self.warn(format!("{}: {} of Fusion's faces lie off the first one's plane; left out", f.name(), caps.len() - mine.len()));
+        }
         let name = format!("{} face", f.name());
         self.free_name(&name);
         self.cmd("sketch.create", json!({"plane": {"origin": fr.o, "x_dir": fr.x, "y_dir": fr.y}, "name": name}))?;
-        self.draw_face(fc, fr)?;
+        for ((fc, _, _, _), _) in &mine {
+            self.draw_face(fc, &fr)?;
+        }
         self.cmd("sketch.finish", json!({}))?;
         let side = if dot(unit(f.spec.as_ref().unwrap().direction), fr.n) >= 0.0 { "positive" } else { "negative" };
         let mut kw = Map::new();
         kw.insert("sketch".into(), json!(name));
-        kw.insert("profiles".into(), json!([{"point": fr.to2(*ip)}]));
+        kw.insert("profiles".into(), json!(mine.iter().map(|((_, _, ip, _), _)| json!({"point": fr.to2(*ip)})).collect::<Vec<_>>()));
         kw.insert("distance".into(), json!(mag(expr)));
         kw.insert("direction".into(), json!(side));
         kw.insert("name".into(), json!(f.name()));
@@ -1291,6 +1387,35 @@ impl Replay {
         self.feature_done(&f.name());
         self.warn(format!("{}: its model face is not on the model here; extruded Fusion's face from a sketch", f.name()));
         Ok(true)
+    }
+
+    /// A spline edge drawn as itself: the piece of its curve the edge
+    /// takes, as a clamped spline (weighted only as a rational quadratic,
+    /// all SolidCraft draws weighted).
+    fn draw_spline_exact(&self, e: &crate::sab::Edge, fr: &Frame) -> bool {
+        let Some(pc) = crate::stepout::edge_piece(e) else { return false };
+        if pc.kind != "spline" || pc.knots.len() != pc.poles.len() + pc.degree + 1 || !(1..=9).contains(&pc.degree) {
+            return false;
+        }
+        // in the sketch's plane
+        if pc.poles.iter().any(|p| dot(fr.n, sub(*p, fr.o)).abs() > 1e-6) {
+            return false;
+        }
+        let w = pc.weights.clone().filter(|w| {
+            let w0 = w[0];
+            w.iter().any(|x| (x - w0).abs() > 1e-12 * w0.abs().max(1.0))
+        });
+        if w.is_some() && pc.degree != 2 {
+            return false;
+        }
+        let mut kw = Map::new();
+        kw.insert("points".into(), json!(pc.poles.iter().map(|p| fr.to2(*p)).collect::<Vec<_>>()));
+        kw.insert("knots".into(), json!(pc.knots));
+        kw.insert("degree".into(), json!(pc.degree));
+        if let Some(w) = w {
+            kw.insert("weights".into(), json!(w));
+        }
+        self.cmd("sketch.spline.control_knots", Value::Object(kw)).is_ok()
     }
 
     pub fn draw_face(&self, fc: &Face, fr: &Frame) -> R {
@@ -1308,6 +1433,7 @@ impl Replay {
                             self.cmd("sketch.arc.three_point", json!({"start": a, "through": fr.to2(pts[2]), "end": b}))?;
                         }
                     }
+                    Some(c) if c.kind == "spline" && self.draw_spline_exact(e, fr) => {}
                     Some(c) if c.kind == "spline" => {
                         let pts = crate::geom::arc_points(e, 48);
                         let p2: Vec<Q2> = pts.iter().map(|p| fr.to2(*p)).collect();

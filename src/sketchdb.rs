@@ -172,6 +172,11 @@ pub struct Text {
     pub frame: Vec<u64>,
     /// the box's centre point
     pub centre: Option<u64>,
+    /// files from later Fusion releases: the box (width along the
+    /// baseline, height up), from construction lines that are not linked
+    /// to the text; the text starts at its left edge, the first line's
+    /// capitals reaching its top
+    pub box_wh: Option<(f64, f64)>,
 }
 
 pub type Xform = [[f64; 4]; 3];
@@ -619,7 +624,9 @@ pub fn parse_text(eid: u64, r: &[u8]) -> Option<Text> {
         if n > 0 && n < 64 && q + 4 + 2 * n <= k {
             let units: Vec<u16> = r[q + 4..q + 4 + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             if let Ok(st) = String::from_utf16(&units) {
-                if !st.is_empty() && printable(&st) {
+                // a text may break lines; a font name does not
+                let ok = if font.is_none() { printable(&st) } else { printable(&st.replace(['\n', '\r'], " ")) };
+                if !st.is_empty() && ok {
                     if font.is_none() {
                         font = Some(st);
                         height = dat(r, q + 4 + 2 * n + 1)? * 10.0;
@@ -645,7 +652,34 @@ pub fn parse_text(eid: u64, r: &[u8]) -> Option<Text> {
         ydir: (m[1], m[5]),
         frame: vec![],
         centre: None,
+        box_wh: None,
     })
+}
+
+/// A text's box drawn as construction lines and not linked to it: the
+/// lines from its origin along its baseline and up directions, closed by two
+/// more. (width, height)
+fn text_box(t: &Text, curves: &IndexMap<u64, Curve>) -> Option<(f64, f64)> {
+    let lines: Vec<&Curve> = curves.values().filter(|c| c.kind == "line" && c.construction).collect();
+    let along = |d: P2| -> Option<f64> {
+        lines.iter().find_map(|c| {
+            for (a, b) in [(c.p0, c.p1), (c.p1, c.p0)] {
+                if dist(a, t.origin) < 1e-4 {
+                    let v = (b.0 - a.0, b.1 - a.1);
+                    let l = (v.0 * v.0 + v.1 * v.1).sqrt();
+                    if l > 1e-6 && ((v.0 * d.0 + v.1 * d.1) / l - 1.0).abs() < 1e-6 {
+                        return Some(l);
+                    }
+                }
+            }
+            None
+        })
+    };
+    let (w, h) = (along(t.xdir)?, along(t.ydir)?);
+    // the far corner closes it
+    let far = (t.origin.0 + w * t.xdir.0 + h * t.ydir.0, t.origin.1 + w * t.xdir.1 + h * t.ydir.1);
+    let ends_at_far = lines.iter().filter(|c| dist(c.p0, far) < 1e-4 || dist(c.p1, far) < 1e-4).count();
+    (ends_at_far == 2).then_some((w, h))
 }
 
 /// 1e-9, after the degree
@@ -976,6 +1010,9 @@ pub fn load_sketches_with(rs: &Records, sketch_ids: &[u64]) -> IndexMap<u64, Ske
             } else {
                 sk.constraints.push(c);
             }
+        }
+        for t in sk.texts.iter_mut().filter(|t| t.frame.is_empty() && t.centre.is_none()) {
+            t.box_wh = text_box(t, &sk.curves);
         }
         for &i in &dim_ids {
             let Some(r) = rs.body(i, 0) else { continue };

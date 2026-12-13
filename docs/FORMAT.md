@@ -402,6 +402,11 @@ history) in standard ACIS order.
   * The participant GUIDs name the target bodies.
   * The operation is new body when the feature creates one, otherwise the
     decoded one (a point-in-body probe where none is decoded).
+  * An extrude of a sketch's text records no profile. Its cached tools are
+    one body per letter, and the regions of the sketch inside their start
+    faces are its profile.
+  * An extrude that starts from a model face can run back towards its
+    sketch: its tool then ends on the sketch side of the start face.
   * A "through all" cut's cached tool shows where Fusion stopped: in one
     sample three such cuts stop 2.54 mm in, through a wall, though the body
     goes on behind it (why is not decoded; the converter cuts to that
@@ -471,6 +476,22 @@ arc/circle 359/368), so records are recognised by structure. References are
   UTF-16 string holding Fusion's expression (`( 15 / 2 ) * 1 mm`), then the
   label position: 2 doubles, sketch-local cm. Its parameter is the entity `id + 1` in the parameter table
   (`d1`, `d2`, ...).
+* **Text** (a member whose records hold `textex_tag`): after `txt_tag_base`,
+  `[u32 n][UTF-16 font] 00 [f64 height, cm] 01 [u64 height parameter]`, then
+  `[u32 n][UTF-16 text]` (line breaks are `\n`), the weight `[u32 400]`, 5
+  bytes, and a 4x4 placement (row-major, cm). Its x and y columns are the
+  text's baseline and up directions; its translation is a corner of the
+  text's box.
+  * Older files link the box to the text with a constraint (the text, 4
+    construction lines, a centre point), and the text is centred in it.
+  * Later files leave the box as 4 construction lines that are not linked to
+    the text, starting at the placement corner along the two directions.
+    The text starts at the box's edge, with no side bearing before its first
+    letter. The first line's capitals reach the box's top, and the height is
+    the capital height. Lines are Arial's ascent plus descent apart
+    (1.117 em), and words wrap at the box's width; a word wider than the box
+    keeps a line of its own. All of this was checked against the per-letter
+    tool bodies Fusion caches, to within 0.02 mm.
 * **Feature parameters** (`d32 = AlongDistance` of Extrude1, `d15/d16` =
   Distance 1/2 of the lever chamfer): the last reference to the parameter id
   lies inside its feature's record span. The role tag is the string before the
