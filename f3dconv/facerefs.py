@@ -191,7 +191,35 @@ class FaceIndex:
                     self.tools.setdefault(nums.pop(), []).append((b, prof))
 
     def faces(self, group) -> list:
-        return self.by_tags.get(frozenset(group), [])
+        """The faces a recipe's face group names. A face two features' faces
+        merged into (coplanar, they became one) carries both tags; where no
+        stored state holds it merged, a state that holds it with more merged
+        in, or its pieces, each under its own tag, when they lie in one
+        plane."""
+        g = frozenset(group)
+        hit = self.by_tags.get(g)
+        if hit or len(g) < 2:
+            return hit or []
+        sup = [f for k, fs in self.by_tags.items() if g < k for f in fs]
+        if sup:
+            return sup
+        parts = [self.by_tags.get(frozenset([t]), []) for t in g]
+        if not all(parts):
+            return []
+        planes = set()
+        for fs in parts:
+            for fc in fs:
+                s = fc.surface
+                if s is None or s.kind != "plane":
+                    return []
+                n = s.normal
+                ln = sum(c * c for c in n) ** 0.5
+                n = tuple(c / ln for c in n)
+                d = sum(a * b for a, b in zip(n, fc.loops[0][0][0].start)) if fc.loops else 0
+                if n[0] < 0 or (n[0] == 0 and (n[1] < 0 or (n[1] == 0 and n[2] < 0))):
+                    n, d = tuple(-c for c in n), -d
+                planes.add((round(n[0], 6), round(n[1], 6), round(n[2], 6), round(d, 4)))
+        return [fc for fs in parts for fc in fs] if len(planes) == 1 else []
 
 
 def assign_tags(order: list, known: dict, tool_tags) -> dict:

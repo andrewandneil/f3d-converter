@@ -630,11 +630,63 @@ class Replay:
 
     # -- model queries ---------------------------------------------------------
     def bodies(self):
+        """The bodies this replay works on: its own component's, where the
+        design holds other components with timelines of their own (a copy
+        lies on the original, and Fusion's features act in their own
+        component)."""
         try:
             r = self.d.cmd.inspect.measure()
-            return [b["name"] for b in r.get("bodies", [])]
+            names = [b["name"] for b in r.get("bodies", [])]
         except Exception:  # noqa: BLE001
             return []
+        only = getattr(self, "only_component", None)
+        skip = getattr(self, "exclude_components", ())
+        if not only and not skip:
+            return names
+        try:
+            own = {c["name"]: set(c.get("bodies") or ())
+                   for c in self.d.cmd.component.list()["components"]}
+        except Exception:  # noqa: BLE001
+            return names
+        if only:
+            return [n for n in names if n in own.get(only, ())]
+        drop = set().union(*(own.get(x, set()) for x in skip))
+        return [n for n in names if n not in drop]
+
+    def _scope(self, edges):
+        """{body: name} for a fillet or chamfer whose picks could snap to a
+        coincident edge of another component's body: the one body of this
+        replay's that all the picks lie on."""
+        if not getattr(self, "only_component", None) and \
+                not getattr(self, "exclude_components", ()):
+            return {}
+        pts = [list(q) for q in edges]
+        hits = []
+        for b in self.bodies():
+            try:
+                res = self.d.cmd.inspect.classify_points(body=b, points=pts)["results"]
+            except Exception:  # noqa: BLE001
+                continue
+            if all(x.get("class") == "on" for x in res):
+                hits.append(b)
+        return {"body": hits[0]} if len(hits) == 1 else {}
+
+    def _new_body_name(self, name):
+        """The name a new body gets here: Fusion's, or (as SolidCraft names
+        bodies across the whole design, and Fusion per component) the first
+        free 'name (k)'; later references to Fusion's name follow it."""
+        alias = getattr(self, "body_alias", None)
+        if alias is None or not name:
+            return name
+        try:
+            taken = {b["name"] for b in self.d.cmd.inspect.measure().get("bodies", [])}
+        except Exception:  # noqa: BLE001
+            taken = set()
+        out, k = name, 2
+        while out in taken:
+            out, k = f"{name} ({k})", k + 1
+        alias[name] = out
+        return out
 
     def faces(self, body):
         return self.d.cmd.model.faces(body=body)["faces"]
@@ -695,6 +747,11 @@ class Replay:
         ex = sorted((f for f in self.D.features if f.kind == "extrude"
                      and f.state is not None and not f.suppressed),
                     key=lambda f: -f.state)
+        if not ex:
+            # a component pasted as a copy, never computed here: its blob is
+            # the history it was copied with, newest first, as its timeline
+            ex = sorted((f for f in self.D.features if f.kind == "extrude"
+                         and f.tpos is not None), key=lambda f: -f.tpos)
         seq = self.cache.seq
         i = 0
         self.tool_of, self.tool_bodies = {}, {}
@@ -1075,11 +1132,11 @@ class Replay:
                 kw["from_"] = list(pt)
             else:
                 kw["start_offset"] = f"{near:.6g} mm"
-        parts = [self.D.bodies[g] for g in f.guids if g in self.D.bodies
-                 and self.D.bodies[g] != f.creates]
+        parts = [(getattr(self, "body_alias", None) or {}).get(self.D.bodies[g], self.D.bodies[g])
+                 for g in f.guids if g in self.D.bodies and self.D.bodies[g] != f.creates]
         if f.creates:
             kw["operation"] = "new"
-            kw["body_name"] = f.creates
+            kw["body_name"] = self._new_body_name(f.creates)
             kw["distance"] = _mag(expr) if expr else f"{span:.6g} mm"
         else:
             # cut or join: is the tool's interior inside existing material?
@@ -1241,7 +1298,7 @@ class Replay:
         if sp.operation == "new":
             kw["operation"] = "new"
             if f.creates:
-                kw["body_name"] = f.creates
+                kw["body_name"] = self._new_body_name(f.creates)
         else:
             kw["operation"] = sp.operation
         try:
@@ -1799,7 +1856,7 @@ class Replay:
             kw["distance2"] = _mag(f.params["Distance 2"])
             if flips and all(x == 1 for x in flips):
                 kw["flip"] = True
-        self.d.cmd.solid.chamfer(**kw)
+        self.d.cmd.solid.chamfer(**kw, **({} if "body" in kw else self._scope(kw.get("edges", []))))
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = [[round(c, 4) for c in q] for q in picks]
 
@@ -1877,7 +1934,7 @@ class Replay:
         if not all(pl for _, pl in plans) and not ok:
             raise err
         if ok:
-            self.d.cmd.solid.chamfer(edges=ok, name=f.name, **base, flip=fl)
+            self.d.cmd.solid.chamfer(edges=ok, name=f.name, **base, flip=fl, **self._scope(ok))
         k, left = 0, []
         for i, (q, pl) in enumerate(plans):
             if not pl:
@@ -1986,7 +2043,7 @@ class Replay:
             for flip in (first, not first):
                 kw["flip"] = flip
                 try:
-                    self.d.cmd.solid.chamfer(**kw)
+                    self.d.cmd.solid.chamfer(**kw, **({} if "body" in kw else self._scope(kw.get("edges", []))))
                     break
                 except Exception:  # noqa: BLE001
                     if flip != first:
@@ -1997,7 +2054,7 @@ class Replay:
             self.rep["features"].append(f.name)
             self.rep.setdefault("edges", {})[f.name] = picks
             return True
-        self.d.cmd.solid.chamfer(**kw)
+        self.d.cmd.solid.chamfer(**kw, **({} if "body" in kw else self._scope(kw.get("edges", []))))
         self.rep["features"].append(f.name)
         self.rep.setdefault("edges", {})[f.name] = picks
         return True
@@ -2060,7 +2117,7 @@ class Replay:
             runouts = []
             self.rep["warnings"].append(f"{f.name}: its run-outs not worked out ({str(e)[:120]})")
         try:
-            self.d.cmd.solid.fillet(edges=picks, radius=rad, name=f.name)
+            self.d.cmd.solid.fillet(edges=picks, radius=rad, name=f.name, **self._scope(picks))
             for i, pl in enumerate(runouts):
                 nm = f"{f.name} (run-out {i + 1})"
                 cp = self.d.cmd.edit.checkpoint()["checkpoint"]
@@ -2140,7 +2197,7 @@ class Replay:
                 okq = [x for x in ok if x != q]
                 try:
                     self.d.cmd.solid.fillet(edges=okq, radius=rad, tangent_chain=False,
-                                            name=f.name)
+                                            name=f.name, **self._scope(okq))
                 except Exception:  # noqa: BLE001
                     self.d.cmd.edit.restore_checkpoint(checkpoint=cp0)
                     continue
@@ -2171,7 +2228,7 @@ class Replay:
                     f"round, profiles cut along the edges")
             if ok and not pre_done:
                 self.d.cmd.solid.fillet(edges=ok, radius=rad, tangent_chain=False,
-                                        name=next(names))
+                                        name=next(names), **self._scope(ok))
             for p, pl in sorted(plans, key=lambda x: bool(x[1]) and x[1][0] == "arc"):
                 if not pl:
                     continue
@@ -2189,7 +2246,8 @@ class Replay:
                         cp2 = self.d.cmd.edit.checkpoint()["checkpoint"]
                         try:    # SolidCraft's own round of it, as before
                             self.d.cmd.solid.fillet(edges=[p], radius=rad,
-                                                    tangent_chain=False, name=nm)
+                                                    tangent_chain=False, name=nm,
+                                                    **self._scope([p]))
                             k += 1
                             continue
                         except Exception:  # noqa: BLE001
@@ -3153,6 +3211,8 @@ class Replay:
 
     def _dry(self, command, params):
         """Whether a command would succeed here (run and rolled back)."""
+        if command in ("solid.fillet", "solid.chamfer") and "body" not in params:
+            params = {**params, **self._scope(params.get("edges", []))}
         try:
             self.d.batch(commands=[{"command": command, "params": params}], dry_run=True)
             return True
@@ -3258,7 +3318,7 @@ class Replay:
             plane = {"origin": list(mul(n, dd)), "normal": list(n)}
         kw = {"bodies": parts, "plane": plane, "name": f.name}
         if f.creates:
-            kw["body_name"] = f.creates
+            kw["body_name"] = self._new_body_name(f.creates)
         else:
             kw["combine"] = True
         self.d.cmd.solid.mirror(**kw)
@@ -3277,31 +3337,27 @@ class Replay:
                 self.rep["warnings"].append(f"component {self.D.component}: {e}")
         marker = None
         inserted = False
-        for f in self.order():
+        here = self.D.component
+        subs = {}
+        for rp, f in self._merged_order():
             if f.rolled_back and marker is None:
                 # inserted designs go in before the marker, as computed
                 self.inserts()
                 inserted = True
                 marker = self._last_feature()
+            if rp.D.component != here:
+                here = self._enter(rp, subs)
+            if rp is self:
+                self._do(f)
+            else:
+                self._do_other(rp, f)
+        if here != self.D.component and self.D.component:
             try:
-                if f.kind == "sketch":
-                    self.sketch(f)
-                elif f.kind == "extrude":
-                    self.extrude(f)
-                elif f.kind in ("fillet", "chamfer"):
-                    before = set(self.bodies())
-                    try:
-                        (self.fillet if f.kind == "fillet" else self.chamfer)(f)
-                    finally:
-                        self._drop_new_bodies(f.name, before)
-                elif f.kind == "work_plane":
-                    self.work_plane(f)
-                elif f.kind == "mirror":
-                    self.mirror(f)
-                else:
-                    self.rep["warnings"].append(f"{f.name}: unsupported feature type")
-            except Exception as e:  # noqa: BLE001
-                self.rep["warnings"].append(f"{f.name}: {e}")
+                self.d.cmd.component.activate(component=self.D.component)
+            except Exception:  # noqa: BLE001
+                pass
+        for rp in subs.values():
+            self.param_renames += rp.param_renames
         if not inserted:
             self.inserts()
         if marker is not None:
@@ -3313,6 +3369,103 @@ class Replay:
             except Exception as e:  # noqa: BLE001
                 self.rep["warnings"].append(f"timeline marker: {e}")
         self.rename_params()
+
+    def _do(self, f):
+        """Build one timeline feature."""
+        try:
+            if f.kind == "sketch":
+                self.sketch(f)
+            elif f.kind == "extrude":
+                self.extrude(f)
+            elif f.kind in ("fillet", "chamfer"):
+                before = set(self.bodies())
+                try:
+                    (self.fillet if f.kind == "fillet" else self.chamfer)(f)
+                finally:
+                    self._drop_new_bodies(f.name, before)
+            elif f.kind == "work_plane":
+                self.work_plane(f)
+            elif f.kind == "mirror":
+                self.mirror(f)
+            else:
+                self.rep["warnings"].append(f"{f.name}: unsupported feature type")
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"{f.name}: {e}")
+
+    def _merged_order(self):
+        """[(replay, feature)]: this design's timeline with the other
+        components' (their own replays) in Fusion's timeline order."""
+        mine, key = [], -1.0
+        for f in self.order():
+            # a feature Fusion's timeline does not list keeps its place
+            key = float(f.tpos) if f.tpos is not None else key + 1e-3
+            mine.append((key, 0, self, f))
+        out = list(mine)
+        self.others = getattr(self, "others", None) or []
+        for k, E in enumerate(self.D.others or []):
+            rp = Replay(E, self.d, self.rep)
+            rp.work_dir = getattr(self, "work_dir", None)
+            rp.tmp_dirs = []
+            rp.only_component = E.component
+            rp.body_alias = {}
+            self.exclude_components = tuple(getattr(self, "exclude_components", ())) + \
+                (E.component,)
+            self.others.append(rp)
+            key = -1.0
+            for f in rp.order():
+                key = float(f.tpos) if f.tpos is not None else key + 1e-3
+                out.append((key, k + 1, rp, f))
+        out.sort(key=lambda x: (x[0], x[1]))
+        return [(rp, f) for _, _, rp, f in out]
+
+    def _enter(self, rp, subs):
+        """Make the component rp builds in the active one (made, under the
+        root, the first time: Fusion's Create Component)."""
+        name = rp.D.component
+        try:
+            if rp is not self and name not in subs:
+                self.d.cmd.component.create(name=name, parent=0, activate=True)
+                subs[name] = rp
+                rp.bind_cache()
+                rp.bind_tags()
+                self.rep.setdefault("components", []).append(name)
+            else:
+                self.d.cmd.component.activate(component=name)
+        except Exception as e:  # noqa: BLE001
+            self.rep["warnings"].append(f"component {name}: {str(e)[:160]}")
+        return name
+
+    def _do_other(self, rp, f):
+        """A feature of another component: its parameters take Fusion's
+        names here, as feature names repeat between components."""
+        try:
+            before = {p["name"] for p in self.d.cmd.parameters.list().get("parameters", [])}
+        except Exception:  # noqa: BLE001
+            before = None
+        n0 = len(self.rep["warnings"])
+        rp._do(f)
+        for i in range(n0, len(self.rep["warnings"])):
+            self.rep["warnings"][i] = f"{rp.D.component}: {self.rep['warnings'][i]}"
+        if before is None:
+            return
+        roles = {"Distance": ("AlongDistance", "Distance", "Distance 1"),
+                 "Radius": ("Radius",), "Distance 2": ("Distance 2",)}
+        try:
+            plist = self.d.cmd.parameters.list().get("parameters", [])
+        except Exception:  # noqa: BLE001
+            return
+        claimed = getattr(self, "claimed_params", set())
+        for p in plist:
+            if p["name"] in before:
+                continue
+            claimed.add(p["name"])
+            if p.get("source") != "feature":
+                continue
+            for tag in roles.get(p.get("input"), ()):
+                if tag in f.param_names:
+                    rp.param_renames.append((p["name"], f.param_names[tag]))
+                    break
+        self.claimed_params = claimed
 
     def inserts(self):
         """Inserted (XRef) designs: their components in place, their bodies
@@ -3391,9 +3544,10 @@ class Replay:
             plist = self.d.cmd.parameters.list().get("parameters", [])
         except Exception:  # noqa: BLE001
             plist = []
+        claimed = getattr(self, "claimed_params", set())
         for p in plist:
             f = by_name.get(p.get("feature"))
-            if f is None or p.get("source") != "feature":
+            if f is None or p.get("source") != "feature" or p["name"] in claimed:
                 continue
             for tag in roles.get(p.get("input"), ()):
                 if tag in f.param_names:
@@ -3528,7 +3682,8 @@ def build(path: str, out_path: str, session_factory=None) -> dict:
             rp.run()
             d.cmd.file.save(path=out_path)
         finally:
-            for t in getattr(rp, "tmp_dirs", []):
+            for t in getattr(rp, "tmp_dirs", []) + [t for o in getattr(rp, "others", [])
+                                                    for t in getattr(o, "tmp_dirs", [])]:
                 shutil.rmtree(t, ignore_errors=True)
     report["out_path"] = out_path
     return report

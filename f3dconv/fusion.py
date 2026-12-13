@@ -354,10 +354,28 @@ def _has_attrib(b: sab.Body, name):
     return any(a and a[0] == name for a in b.attribs)
 
 
-def load_cache(path: str, order: bytes = b"") -> Cache | None:
+def _component_blobs(bulk: bytes, comp: str, window: int = 60000):
+    """The ASM blobs a component's own records name (BREP.<guid>.smb: its
+    history; .smbh: its final bodies): those named just after its name."""
+    out = {}
+    at = bulk.find(comp.encode("utf-16le"))
+    if at < 0:
+        return out
+    pat = re.compile(rb"B\x00R\x00E\x00P\x00\.\x00((?:[0-9a-f-]\x00){36})\.\x00s\x00m\x00b\x00(h\x00)?")
+    for m in pat.finditer(bulk, at, at + window):
+        ext = ".smbh" if m.group(2) else ".smb"
+        out.setdefault(ext, "BREP." + m.group(1).decode("utf-16le") + ext)
+    return out
+
+
+def load_cache(path: str, order: bytes = b"", blobs: dict | None = None) -> Cache | None:
     z = zipfile.ZipFile(path)
     smb = [n for n in z.namelist() if n.endswith(".smb")]
     smbh = [n for n in z.namelist() if n.endswith(".smbh")]
+    if blobs is not None:
+        # a given component's own blobs
+        smb = [n for n in smb if n.rsplit("/", 1)[-1] == blobs.get(".smb")]
+        smbh = [n for n in smbh if n.rsplit("/", 1)[-1] == blobs.get(".smbh")]
     if not smb:
         return None
     if order:
@@ -409,14 +427,21 @@ class Design:
     sketches: dict = None  # sketch id -> sketchdb.Sketch (entities, constraints, dims)
     param_names: dict = None  # parameter entity id -> name (d1.., user names)
     component: str | None = None  # the component the timeline builds in (None: root)
+    marker: int | None = None     # the timeline marker: the last computed item's position
+    others: list = None           # the root's other components with a timeline of their own
 
 
-def load(path: str) -> Design:
+def load(path: str, component_list=None, marker_at=None) -> Design:
+    """The design whose timeline builds the root's first component (or,
+    given component_list, the component that list belongs to), with the
+    root's other components that have a timeline of their own (others)."""
     from . import neutron as N
     cont = open_f3d(path)
     bulk = cont.design.bulk
     feats, sids, bodies = parse_features(bulk)
-    feats, sids, comp = _root_design(bulk, feats, sids)
+    every = list(feats)
+    feats, sids, comp = _root_design(bulk, feats, sids, want=component_list,
+                                     marker_at=marker_at)
     params = [(p.name, p.expression) for p in
               _user_params(bulk)]
     from . import sketchdb
@@ -430,8 +455,48 @@ def load(path: str) -> Design:
     except Exception:  # noqa: BLE001
         pnames = {}
     _bind_feature_params(bulk, feats, sketches, pnames)
-    return Design(path, feats, sids, bodies, load_cache(path, bulk), params, sketches, pnames,
-                  comp)
+    blobs = _component_blobs(bulk, comp) if component_list is not None and comp else None
+    marker = max((f.tpos for f in feats if f.tpos is not None and f.state is not None),
+                 default=None) if marker_at is None else marker_at
+    D = Design(path, feats, sids, bodies, load_cache(path, bulk, blobs), params, sketches,
+               pnames, comp, marker, [])
+    if component_list is None:
+        for lid in _other_timelines(bulk, every, feats):
+            try:
+                D.others.append(load(path, component_list=lid, marker_at=marker))
+            except Exception:  # noqa: BLE001 - that component is left out
+                continue
+    return D
+
+
+def _other_timelines(bulk, every, mine):
+    """The feature lists of the root's other components that have features
+    of their own (a component pasted as a copy keeps its own history), not
+    an inserted design's. In timeline order."""
+    from . import features as FX
+    from . import xref
+    ix = FX.Index(bulk)
+    own = {f.rec for f in mine if getattr(f, "rec", None)}
+    try:
+        inserted = {p.name for p in xref.find(bulk)}
+    except Exception:  # noqa: BLE001
+        inserted = set()
+    tl = next(iter(FX.timeline_lists(ix)), None)
+    pos = {i: k for k, i in enumerate(tl[2])} if tl else {}
+    out = []
+    for lid, ids in FX.component_lists(ix):
+        ids = set(ids)
+        if ids & own:
+            continue
+        cid, is_root = FX.owning_component(ix, lid)
+        if cid is None or is_root or FX.component_name(ix, cid) in inserted:
+            continue
+        recs = [ix.record_at(f.offset) for f in every if f.offset >= 0]
+        n = [r for r in recs if r in ids]
+        if len(n) < 2 or not any(r in pos for r in n):
+            continue
+        out.append((min(pos[r] for r in n if r in pos), lid))
+    return [lid for _, lid in sorted(out)]
 
 
 def _bind_feature_params(bulk, feats, sketches, pnames):
@@ -463,7 +528,7 @@ def _user_params(bulk):
     return [P(k, v["expression"]) for k, v in N.extract_user_parameters(bulk).items()]
 
 
-def _root_design(bulk, feats, sids):
+def _root_design(bulk, feats, sids, want=None, marker_at=None):
     """Keep the root design's features when the bulk also holds inserted or
     derived designs. The root component's record lists its whole timeline;
     it is the list that holds the first feature in the stream. Extrudes get
@@ -479,7 +544,7 @@ def _root_design(bulk, feats, sids):
     if placed:
         first = min(placed, key=lambda f: f.offset)
         for lid, ids in FX.component_lists(ix):
-            if first.rec in ids:
+            if (lid == want) if want is not None else (first.rec in ids):
                 hit = sum(1 for f in placed if f.rec in ids)
                 if best is None or hit > best[0]:
                     best = (hit, set(ids), lid)
@@ -520,7 +585,7 @@ def _root_design(bulk, feats, sids):
         for f in feats:
             f.tpos = tl[1].get(f.rec)
     marker = max((f.tpos for f in feats if f.tpos is not None and f.state is not None),
-                 default=None)
+                 default=None) if marker_at is None else marker_at
     for f in feats:
         past = marker is not None and f.tpos is not None and f.tpos > marker
         if f.kind not in ("sketch", "work_plane") and f.state is None and f.rec is not None:
