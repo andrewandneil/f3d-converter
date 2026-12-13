@@ -71,8 +71,8 @@ impl Replay {
         let pname = f.param_names.get("RotateAngle").filter(|s| !s.is_empty()).cloned();
         let expr = signed(&f.params["RotateAngle"]);
         let cp = self.checkpoint()?;
-        // (Python names the scratch parameter after id(f); the feature's
-        // entity id is as unique and is the same every run)
+        // a scratch parameter, named after the feature's entity id; it takes
+        // Fusion's name when the parameters are renamed at the end
         let tmp = pname.as_ref().map(|p| format!("fusion_{}_{}", p, f.eid.unwrap_or(0) % 100000));
         let res: R = (|| {
             let angle = match &tmp {

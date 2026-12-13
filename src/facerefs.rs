@@ -40,7 +40,11 @@ pub struct Recipe {
 }
 
 pub fn parse_recipe(ix: &Index, eid: u64) -> Option<Recipe> {
-    let r = ix.r.body(eid, 0)?;
+    parse_recipe_body(ix.r.body(eid, 0)?, eid)
+}
+
+/// A class-452 record's body as a face or edge recipe.
+pub fn parse_recipe_body(r: &[u8], eid: u64) -> Option<Recipe> {
     let kind = if bfind(r, b"face_recipe_data", 0).is_some() {
         "face"
     } else if bfind(r, b"edge_recipe_data", 0).is_some() {

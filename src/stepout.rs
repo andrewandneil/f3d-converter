@@ -539,3 +539,27 @@ pub fn render(model: &Model, bodies: &[&Body], names: &[String], product: &str) 
     }
     (text, written, skipped)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_spline_surface() {
+        let s = Surface {
+            kind: "spline".into(),
+            du: 1,
+            dv: 1,
+            uknots: vec![0.0, 0.0, 1.0, 1.0],
+            vknots: vec![0.0, 0.0, 1.0, 1.0],
+            poles: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+            ..Default::default()
+        };
+        let mut w = W { lines: vec![], n: 0 };
+        let mut b = BodyW { w: &mut w, xf: None, verts: HashMap::new(), edges: HashMap::new(), curves: HashMap::new(), pieces: vec![] };
+        let (_, flip) = b.surface(Some(&Rc::new(s))).unwrap();
+        let text = w.lines.join("\n");
+        assert!(text.contains("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((") && !flip);
+        assert!(text.contains("(2,2),(2,2),(0.,1.0),(0.,1.0)"));
+    }
+}

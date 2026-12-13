@@ -26,12 +26,12 @@ enum Cmd {
     },
     /// Decode an .f3d and print its timeline and parameters
     Inspect { f3d: String },
-    /// Internal: dump one decoded layer as JSON (for parity checks)
+    /// Internal: dump one decoded layer as JSON (for debugging the decoder)
     #[command(hide = true)]
     Dump { layer: String, f3d: String },
 }
 
-/// FNV-1a of a text, as a hex string (the same in the Python dump)
+/// FNV-1a of a text, as a hex string
 fn fnv(s: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {

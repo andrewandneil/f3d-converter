@@ -861,7 +861,9 @@ mod tests {
 
     #[test]
     fn bs3_surface_layout() {
-        // an extruded cubic, 4 x 2 poles; see the Python test of the same name
+        // nubs du dv (closures, singularities) nku nkv, knots with
+        // multiplicities, the poles along u for each v, then the fit
+        // tolerance: an extruded cubic, 4 x 2 poles; poles scaled cm -> mm
         let row0 = [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [2.0, 0.0, 1.0], [3.0, 0.0, 0.0]];
         let mut t = vec![Tok::Id("nubs".into())];
         for v in [3, 1, 0, 0, 0, 0, 2, 2] {
@@ -886,5 +888,38 @@ mod tests {
         assert_eq!(poles[1][0], [10.0, 0.0, 10.0]);
         assert_eq!(poles[1][1], [10.0, 10.0, 10.0]);
         assert!(w.is_none());
+    }
+
+    #[test]
+    fn bs3_surface_rejects_a_curve() {
+        // a B-spline curve (nubs degree closure nknots knot mult ...) is not
+        // a surface
+        let mut t = vec![Tok::Id("nubs".into()), Tok::Int(3), Tok::Int(0), Tok::Int(2), Tok::F(0.0), Tok::Int(3), Tok::F(1.0), Tok::Int(3)];
+        t.extend((0..13).map(|_| Tok::F(0.0)));
+        let m = Model::from_records(vec![], vec![]);
+        assert!(m.bs3_surface(&t, 0).is_none());
+    }
+
+    #[test]
+    fn bs3_surface_rational() {
+        // nurbs carries the rational directions after the degrees (an end
+        // knot's multiplicity is the degree)
+        let mut t = vec![Tok::Id("nurbs".into()), Tok::Int(1), Tok::Int(1), Tok::Id("both".into())];
+        for v in [0, 0, 0, 0, 2, 2] {
+            t.push(Tok::Int(v));
+        }
+        for (k, m) in [(0.0, 1), (1.0, 1), (0.0, 1), (1.0, 1)] {
+            t.push(Tok::F(k));
+            t.push(Tok::Int(m));
+        }
+        for p in [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 0.5]] {
+            t.extend(p.iter().map(|x| Tok::F(*x)));
+        }
+        t.push(Tok::F(0.0));
+        let m = Model::from_records(vec![], vec![]);
+        let (du, dv, _, _, poles, w) = m.bs3_surface(&t, 0).unwrap();
+        assert_eq!((du, dv), (1, 1));
+        assert_eq!((poles.len(), poles[0].len()), (2, 2));
+        assert_eq!(w, Some(vec![vec![1.0, 1.0], vec![0.5, 0.5]]));
     }
 }

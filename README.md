@@ -149,43 +149,50 @@ parameters added and renamed, and a warning for everything that is not 1:1.
 SolidCraft writes the document, and reads the temporary STEP files of placed
 parts, in the output's folder.
 
-### The Python reference
+### Tests
 
-The converter was first written in Python (`f3dconv/`). That version stays in
-the repository as the reference until the Rust port has been shown equal to
-it on every sample, then it goes. The parity tools:
+```bash
+cargo test --release
+```
 
-- `tools/parity.sh <layer> files...`: each decoded layer (container, neutron,
-  sab, fusion, xref, facerefs) dumped by both and compared.
-- `tools/cmdlog.py`: the Python converter, logging every SolidCraft call.
-  The Rust converter logs the same calls when `$F3DCONV_CMDLOG` names a file.
-- `tools/replay_parity.sh files...`: the Rust conversion of each design, its
-  command stream compared call by call with the Python log
-  (`tools/cmddiff.py`), and its report compared too (`tools/repdiff.py`).
+The tests that read the sample designs, and the ones that convert them in
+SolidCraft and check the result (body names, volumes and face counts against
+Fusion's STEP exports, sketch degrees of freedom, Fusion's parameter names),
+pass without checking anything where the samples are absent: they are
+private and not in this repository.
+
+### History
+
+The converter was first written in Python. The Rust port was checked against
+it on every sample: each decoded layer equal, then every SolidCraft call of a
+conversion equal, call by call (22,185 calls on the largest sample), the
+report equal, and the saved documents equal. Then the Python went; it is in
+the git history.
 
 ## Layout
 
 ```
-src/              the Rust converter (one module per Python one below;
-                  replay/ splits replay.py, sc.rs is the SolidCraft client,
-                  pyfmt.rs keeps Python's float arithmetic and formatting)
-f3dconv/          the Python reference:
-  container.py    .f3d ZIP and manifest parsing
-  neutron.py      Neutron Meta/Bulk decoder (catalog, parameters, census)
-  fusion.py       timeline features, bodies, parameters, B-rep cache
-  sab.py          ASM SAB binary B-rep reader
-  sketchdb.py     Fusion sketch entities, constraints, dimensions
-  sketch_emit.py  rebuilds a decoded sketch in SolidCraft
-  facerefs.py     Fusion's face/edge references, by B-rep tag
-  xref.py         occurrences, inserted designs, hidden parts
-  stepout.py      writes SAB bodies as STEP (for import into SolidCraft)
-  replay.py       replays the timeline into a SolidCraft document
-  cli.py          command line
-  emit.py, decode.py, reconstruct.py, ir.py, geometry.py
-                  the earlier STEP-guided emitter (`convert --legacy`)
+src/
+  container.rs    .f3d ZIP and manifest parsing
+  neutron.rs      Neutron Meta/Bulk decoder (catalog, parameters, census)
+  features.rs     BulkStream records, timeline lists, decoded extrudes
+  profiles.rs     extrude profiles from Fusion's region cache
+  fusion.rs       timeline features, bodies, parameters, B-rep cache
+  sab.rs          ASM SAB binary B-rep reader
+  sketchdb.rs     Fusion sketch entities, constraints, dimensions
+  sketch_emit.rs  rebuilds a decoded sketch in SolidCraft
+  facerefs.rs     Fusion's face/edge references, by B-rep tag
+  xref.rs         occurrences, inserted designs, hidden parts
+  stepout.rs      writes SAB bodies as STEP (for import into SolidCraft)
+  geom.rs         vectors, frames, planes
+  pyfmt.rs        Python's float arithmetic and formatting, kept exactly
+  sc.rs           the SolidCraft client (MCP over stdio)
+  replay/         replays the timeline into a SolidCraft document:
+                  extrude.rs, chamfer.rs, fillet.rs, planes.rs, run.rs
+  main.rs         command line
 docs/F3D_STRUCTURE.md  map of the .f3d structure
 docs/FORMAT.md    the reverse-engineering log / detailed specification
-tests/            pytest suite (needs SolidCraft and the private
+tests/            cargo tests (the sample-based ones need the private
                   sample .f3d files in samples/, which are not included)
 ```
 

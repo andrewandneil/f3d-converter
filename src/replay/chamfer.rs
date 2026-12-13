@@ -161,8 +161,8 @@ impl Replay {
         let mut flips: Vec<usize> = Vec::new();
         let parts: Vec<String> = f.guids.iter().filter_map(|g| self.dz.bodies.get(g).cloned()).collect();
         let parts = if parts.is_empty() { None } else { Some(parts) };
-        // body by body, as Python's generator runs: the loop's own model
-        // queries come between one body's scan and the next
+        // body by body: the loop's own model queries come between one
+        // body's scan and the next
         let scan: Vec<String> = match parts.clone() {
             Some(p) => p,
             None => self.bodies(),

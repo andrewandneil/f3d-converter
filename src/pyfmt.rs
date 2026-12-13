@@ -1,5 +1,6 @@
-//! Python's number formatting, so text the converter writes (STEP files,
-//! expressions) is the same as the Python converter's.
+//! Python's number formatting and float arithmetic, kept exactly: the
+//! converter was first written in Python, and the Rust port was proven equal
+//! to it bit for bit (STEP text, expressions, every SolidCraft call).
 
 /// `repr(x)` for a float: the shortest round-trip digits, fixed notation
 /// for decimal exponents in [-4, 16), else `d.ddde+XX`.
@@ -37,7 +38,7 @@ pub fn repr(x: f64) -> String {
 }
 
 /// Python's built-in `sum()` of floats (3.12+): Neumaier's compensated
-/// summation, so results match the Python converter's to the bit.
+/// summation (results equal the original converter's to the bit).
 pub fn sum<I: IntoIterator<Item = f64>>(xs: I) -> f64 {
     let mut f = 0.0f64;
     let mut c = 0.0f64;

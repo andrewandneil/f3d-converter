@@ -26,7 +26,7 @@ pub fn norm(a: P3) -> f64 {
 pub fn unit(a: P3) -> P3 {
     let n = norm(a);
     if n != 0.0 {
-        // x / n, as the Python does (not x * (1 / n))
+        // x / n (not x * (1 / n): the last bit differs)
         a.map(|x| x / n)
     } else {
         a

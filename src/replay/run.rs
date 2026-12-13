@@ -18,7 +18,7 @@ use crate::sc::Session;
 use crate::sketch_emit::cut;
 use crate::xref::{self, Mat, Occ, Placed, Written};
 
-/// The driver's own state (Python's `_hidden_parts`, `_occs`, `_ins_*`).
+/// The driver's own state: hidden parts, occurrences, inserted designs.
 #[derive(Default)]
 pub struct RunState {
     pub hidden_parts: Vec<(usize, Occ)>,
@@ -91,7 +91,7 @@ impl Replay {
     }
 
     /// Run `g` on another component's replay, with the report it shares with
-    /// this one (Python's replays hold the one report dict).
+    /// this one: all the replays write the one report.
     fn with_other<T>(&mut self, i: usize, g: impl FnOnce(&mut Replay) -> T) -> T {
         std::mem::swap(&mut self.rep, &mut self.others[i].rep);
         let out = g(&mut self.others[i]);
@@ -808,7 +808,7 @@ impl Replay {
             }
         }
         if let Some(e) = failed {
-            // (Python lets this raise out of run(); the build then fails)
+            // a failed rename fails the build
             self.run_error = Some(e);
         }
     }

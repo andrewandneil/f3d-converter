@@ -348,8 +348,8 @@ pub fn reflist(b: &[u8], p: usize, stride: usize) -> Option<(Vec<u64>, Vec<Optio
     Some((ids, extra, q))
 }
 
-/// The u64 value of an attribute and the offset after it. As in the Python,
-/// a missing genesis tag reads at offset 22.
+/// The u64 value of an attribute and the offset after it. A
+/// missing genesis tag reads at offset 22.
 pub fn attr_u64(r: &[u8], name: &[u8]) -> (Option<u64>, i64) {
     let Some(i) = bfind(r, name, 0) else { return (None, -1) };
     let j = bfind(r, GEN, i).map(|g| g as i64).unwrap_or(-1) + GEN.len() as i64;

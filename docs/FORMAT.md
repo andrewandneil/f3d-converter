@@ -324,9 +324,9 @@ warnings** (an earlier chord-and-trim shortcut left one edge ~3×10⁻⁵ mm off
 cylinder).
 
 The STEP-guided assembly above is superseded by the timeline replay (section 8);
-it remains as `f3dconv convert --legacy`.
+it was dropped when the converter moved to Rust (it is in the git history).
 
-## 8. Timeline replay from the F3D alone (`f3dconv/fusion.py`, `replay.py`)
+## 8. Timeline replay from the F3D alone (`src/fusion.rs`, `src/replay/`)
 
 ### 8a. Feature records
 Each feature is marked `[u32 len][UTF-16 kind]` (Extrude, Fillet, Chamfer, Mirror,
@@ -346,7 +346,7 @@ Side1Offset, ProfileOffset. A body record is `guid, "D_N", …, "PrismMaterial-�
 <body name>`; its owner is the feature whose span holds it. The SketchesRoot
 list is `[u32 n][n × (0x01, u64 id, 0x0000)]`.
 
-### 8b. B-rep files are ASM SAB (`f3dconv/sab.py`)
+### 8b. B-rep files are ASM SAB (`src/sab.rs`)
 `BREP.*.smb` and `.smbh` begin "ASM BinaryFile8". Tags: 0x04 long, 0x06 double,
 0x07 str8, 0x0C ref, 0x0D/0x0E ident, 0x11 end, 0x13 position, 0x14 vector,
 0x15 enum. Ref index = record index, and units are cm (scale ×10; the header
@@ -383,7 +383,7 @@ Results:
 * `panasonic-ju-455-lever`: 5 items, including a two-distance chamfer. The
   volume matches and the boolean difference is empty.
 
-## 9. Sketch entities, constraints and dimensions (`f3dconv/sketchdb.py`)
+## 9. Sketch entities, constraints and dimensions (`src/sketchdb.rs`)
 
 Fusion's own sketch, not the region set: every point, line, arc and circle,
 the construction and projected flags, every geometric constraint and every
@@ -435,7 +435,7 @@ arc/circle 359/368), so records are recognised by structure. References are
   lies inside its feature's record span. The role tag is the string before the
   `dN` name.
 
-**Rebuild** (`f3dconv/sketch_emit.py`):
+**Rebuild** (`src/sketch_emit.rs`):
 
 * Each sketch is made on its real face, or else on Fusion's plane.
 * Points are shared between curves exactly as in Fusion, and the Fusion

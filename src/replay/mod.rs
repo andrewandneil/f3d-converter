@@ -117,7 +117,7 @@ pub struct Replay {
     pub end_keeps: std::collections::HashMap<[u64; 3], (P3, P3, fillet::Cyl)>,
     pub claimed_params: HashSet<String>,
     pub run_state: run::RunState,
-    /// an error run() lets out (Python raises it)
+    /// an error that fails the build (a parameter rename refused)
     pub run_error: Option<E>,
 }
 
