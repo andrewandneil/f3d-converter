@@ -36,6 +36,47 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// A hole's curve list: a list, or a dict with "curves".
+/// A point inside a profile that is a ring between two concentric circles
+/// less than 0.01 mm apart, and points around the ring's middle.
+fn sliver_ring_point(pr: &Value, curves: &IndexMap<String, Value>) -> Option<(Q2, Vec<Q2>)> {
+    let outer = str_list(pr.get("curves"));
+    let holes: Vec<Vec<String>> = pr.get("holes").and_then(|h| h.as_array()).into_iter().flatten().map(hole_curves).collect();
+    if outer.len() != 1 || holes.len() != 1 || holes[0].len() != 1 {
+        return None;
+    }
+    let circ = |id: &String| -> Option<(Q2, f64)> {
+        let c = curves.get(id).filter(|c| c.get("type").and_then(|t| t.as_str()) == Some("circle"))?;
+        let ca = c.get("center_at")?.as_array()?;
+        Some(([ca.first()?.as_f64()?, ca.get(1)?.as_f64()?], c.get("radius")?.as_f64()?))
+    };
+    let (c1, r1) = circ(&outer[0])?;
+    let (c2, r2) = circ(&holes[0][0])?;
+    if (c1[0] - c2[0]).hypot(c1[1] - c2[1]) > 1e-6 || (r1 - r2).abs() > 1e-2 || r1 <= r2 {
+        return None;
+    }
+    let r = (r1 + r2) / 2.0;
+    let around = (0..16).map(|i| {
+        let a = i as f64 * std::f64::consts::PI / 8.0;
+        [c1[0] + r * a.cos(), c1[1] + r * a.sin()]
+    });
+    Some(([c1[0] + r, c1[1]], around.collect()))
+}
+
+/// Distance from a point to the nearest edge of polygons.
+fn poly_dist(p: Q2, polys: &[Poly]) -> f64 {
+    let mut best = f64::INFINITY;
+    for poly in polys {
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            best = best.min((p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy));
+        }
+    }
+    best
+}
+
 fn hole_curves(h: &Value) -> Vec<String> {
     if h.is_array() {
         str_list(Some(h))
@@ -350,6 +391,15 @@ impl Replay {
         };
         let mut picked: Vec<Value> = fixed.iter().map(|c| c.0.clone()).collect();
         picked.extend((0..k).filter(|i| mask >> i & 1 == 1).map(|i| free[i].0.clone()));
+        if !picked.is_empty() && !as_index {
+            // a hair-thin ring between two all but equal circles, well inside
+            // Fusion's profile: no polygon finds a point in it
+            for (pr, _) in &shapes {
+                if let Some(p) = sliver_ring_point(pr, &curves).filter(|p| p.1.iter().all(|q| faces.iter().any(|fc| pip(*q, fc) && poly_dist(*q, fc) > 1e-3))) {
+                    picked.push(json!(p.0));
+                }
+            }
+        }
         if picked.is_empty() {
             None
         } else {
@@ -635,9 +685,11 @@ impl Replay {
             }
         }
         let mut profs = profs.unwrap();
+        // Fusion's stored loops, when the cached profile's points replace them
+        let mut stored_loops: Option<Vec<Value>> = None;
         if profs.first().map(|p| p.is_object() && p.get("loops").is_some()).unwrap_or(false) {
             if let Some(seeds) = self.check_loops(f, sid, &fr, &profs).filter(|s| !s.is_empty()) {
-                profs = seeds.into_iter().map(|p| json!({"point": p})).collect();
+                stored_loops = Some(std::mem::replace(&mut profs, seeds.into_iter().map(|p| json!({"point": p})).collect()));
             }
         }
         let sv = match self.tool_side(f, sid, &tools) {
@@ -798,6 +850,19 @@ impl Replay {
                     })()
                 }
             }
+        };
+        let first_try = match (first_try, stored_loops) {
+            (Err(e), Some(loops)) if e.contains("profile") => {
+                // the cached profile's points do not pick distinct regions
+                // here: the loops Fusion stored, as SolidCraft reads them
+                kw.insert("profiles".into(), json!(loops));
+                let r = self.solid_extrude(kw.clone());
+                if r.is_ok() {
+                    self.warn(format!("{}: Fusion's stored loops used ({})", name, cut(&e, 90)));
+                }
+                r
+            }
+            (r, _) => r,
         };
         if let Err(e) = first_try {
             let p0 = profs.first().map(|p| py_repr(p)).unwrap_or_default();
@@ -989,20 +1054,31 @@ impl Replay {
             by_set.entry(ids).or_default().push(area_of(&pr));
         }
         let mut got = 0.0;
+        let mut unknown = false;
         for pf in profs {
-            let areas = by_set.get(&Self::loop_set(pf))?;
-            if areas.is_empty() || areas.len() > 1 {
-                // SolidCraft will say what is wrong
-                return None;
+            match by_set.get(&Self::loop_set(pf)) {
+                Some(areas) if areas.len() == 1 => got += areas[0],
+                Some(_) => {
+                    // SolidCraft will say what is wrong
+                    return None;
+                }
+                None => {
+                    // no region is bounded by these curves alone: a curve
+                    // inside splits it, and SolidCraft would take one piece
+                    unknown = true;
+                }
             }
-            got += areas[0];
         }
-        if (got - want).abs() <= (2e-3 * want).max_py(2e-3) {
+        if !unknown && (got - want).abs() <= (2e-3 * want).max_py(2e-3) {
             return None;
         }
         let seeds = self.cached_seeds(f, sid, fr, false);
         if seeds.as_ref().map(|s| !s.is_empty()).unwrap_or(false) {
-            self.warn(format!("{}: Fusion's stored regions add up to {:.3} mm2, its profile is {:.3} mm2; picked by the cached profile", f.name(), got, want));
+            if unknown {
+                self.warn(format!("{}: a curve inside Fusion's stored region splits it here; picked by the cached profile ({:.3} mm2)", f.name(), want));
+            } else {
+                self.warn(format!("{}: Fusion's stored regions add up to {:.3} mm2, its profile is {:.3} mm2; picked by the cached profile", f.name(), got, want));
+            }
         }
         seeds
     }

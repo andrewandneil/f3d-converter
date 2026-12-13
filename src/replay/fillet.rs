@@ -139,6 +139,23 @@ impl Replay {
                 picks.push(q);
             }
         }
+        if picks.len() > 1 {
+            // rounds of this radius a later fillet makes leave the same
+            // trace: where Fusion's recipes name edges that are all among
+            // them, only those
+            let nw = self.rep.get("warnings").and_then(|w| w.as_array()).map(|a| a.len()).unwrap_or(0);
+            let rec: Vec<P3> = self.recipe_edges(f).into_iter().map(|(q, _)| q).collect();
+            if let Some(a) = self.rep.get_mut("warnings").and_then(|w| w.as_array_mut()) {
+                a.truncate(nw);
+            }
+            let near = |q: &P3, x: &P3| norm(sub(*q, *x)) < 1e-4;
+            if !rec.is_empty() && rec.iter().all(|q| picks.iter().any(|x| near(q, x))) {
+                let mine: Vec<P3> = picks.iter().filter(|x| rec.iter().any(|q| near(q, x))).cloned().collect();
+                if mine.len() < picks.len() {
+                    picks = mine;
+                }
+            }
+        }
         if picks.is_empty() {
             // nothing in the final B-rep shows it: the edges Fusion's
             // recipes name

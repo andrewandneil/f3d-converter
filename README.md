@@ -101,8 +101,13 @@ A fourth, saved by a later Fusion release, is listed last:
     root's features, built on the root's own sketches, do not move with
     it), and the timeline recomputes with no failing feature.
   - The main body is within 4.3 mm³ (0.003%) of Fusion's (167694.75 mm³
-    against 167690.45 mm³; 1458 faces against 1490), the second
-    component's within 0.12% (30505 against 30541 mm³).
+    against 167690.45 mm³; 1458 faces against 1490). The second
+    component's is Fusion's to 0.0002 mm³ (30541.1198 against 30541.1200);
+    it has 221 faces against Fusion's 197 because SolidCraft keeps the
+    faces two features leave on one cylinder or cone apart (its four
+    corner holes are cut by three extrudes each), where Fusion merges them.
+  - Its fillets each round the edges Fusion's own fillet does, even where
+    two fillets of the same radius leave the same trace on the final body.
   - Its four engraved texts are live sketch texts, placed as Fusion draws
     them: the capital height Fusion stores, starting at the text box's
     edge with the first line's capitals at its top, words wrapped to the
@@ -113,10 +118,8 @@ A fourth, saved by a later Fusion release, is listed last:
   - Fusion's "through all" cuts that stop inside material, as its cached
     tools show, are cut to that depth; an extrude of model faces "to an
     object" takes the cached tool's length.
-  - **Not 1:1 yet.** The second component has 241 faces where Fusion has
-    197, and two fillets (one in each component) find no edge. A PCB
-    variant Fusion hides is placed shown (where Fusion keeps that flag is
-    not decoded yet).
+  - **Not 1:1 yet.** A PCB variant and an older bottom that Fusion hides
+    are placed shown (where Fusion keeps that flag is being decoded).
 
 Changing a parameter (user parameters, sketch dimensions, feature distances)
 rebuilds the model.
@@ -143,7 +146,8 @@ Known differences that come from SolidCraft, not from the converter:
 
 - SolidCraft keeps two coincident fillet faces that Fusion merges into one, so
   the lever has 12 faces against Fusion's 11. The shape and volume are the
-  same.
+  same. Likewise faces that separate features leave on one surface stay
+  separate faces.
 - Body names must be unique across a SolidCraft design, so a pasted copy's
   `Body1` becomes `Body1 (2)`.
 - Where a sketch holds a redundant pair Fusion accepts (a line through a

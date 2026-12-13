@@ -416,9 +416,28 @@ history) in standard ACIS order.
   own transform can be the identity while the placed-path record (403) that
   names both the occurrence and its component holds the transform Fusion
   draws it at (seen for a component with a timeline of its own, moved 3 mm).
+  Whether an occurrence is shown (its light bulb) is not in the occurrence
+  record, its companion records (class 280, 272), the 403 paths, the
+  appearance table (ACT segment) or the browser segment: hidden and shown
+  occurrences store the same bytes there, apart from ids and an index that
+  is unique per occurrence. The display scene
+  (`OGS.BlobFolder/OGS/DefaultScene/world`, UTF-16 class names) holds
+  `OverrideVisibilityAttribute` records, each after a
+  `PersistentPassiveNodePath` whose node ids are big-endian u16s in
+  zero-padded slots (root, occurrence, component, nested occurrence...);
+  their value does not match what Fusion's own STEP export leaves out, so
+  this is not decoded yet.
+* **Profiles split by a stray curve:** a region Fusion stored as one loop can
+  be split in the sketch by a curve inside it (a second, all but equal
+  circle 0.0001 mm from the first, or lines across a circle). The profile
+  is then picked by Fusion's cached profile face, and a hair-thin ring
+  between two concentric circles inside it is picked by a point on its
+  middle radius.
 * **Chamfer and fillet:** a candidate edge is kept when its bevel plane (or
   cone, for circular edges) or fillet cylinder is a face of the **final** body
-  and the probe points fall inside that face's outline.
+  and the probe points fall inside that face's outline. Two fillets of one
+  radius leave the same trace; where the feature's edge references resolve
+  to edges that are all among the candidates, only those are its edges.
 * **Mirror:** the plane whose reflection of the snapshot bbox equals a final
   body bbox.
 
